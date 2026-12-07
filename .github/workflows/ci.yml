@@ -1,0 +1,34 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      # this repository uses SHA-256 object ids, which actions/checkout does not support yet
+      - name: checkout
+        shell: bash
+        run: |
+          git init -q --object-format=sha256 .
+          git remote add origin "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}"
+          git fetch -q --depth 1 origin "${{ github.sha }}"
+          git checkout -q FETCH_HEAD
+      - name: qemu with hardware speedup
+        run: |
+          sudo apt-get update && sudo apt-get install -y qemu-system-x86
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules && sudo udevadm trigger --name-match=kvm
+      - run: cargo test --release --locked
+      - run: cargo build --release --locked
+      - run: ./target/release/nakedbox doctor
+      - run: ./target/release/nakedbox run 'uname -a; nakedeye --version'
+      - name: agent checks (MCP), including real websites
+        env:
+          NAKEDBOX_TEST_INTERNET: "1"
+        run: python3 tests/e2e_mcp.py target/release/nakedbox
+      - name: same checks without hardware speedup
+        run: sudo chmod 000 /dev/kvm && ./target/release/nakedbox doctor && python3 tests/e2e_mcp.py target/release/nakedbox

@@ -1,0 +1,25 @@
+[package]
+name = "nakedbox"
+version = "0.1.0"
+edition = "2021"
+description = "A tiny computer for AI agents: a 5 MB Linux box with a shielded browser, rewind and a flight recorder"
+license = "MIT"
+repository = "https://github.com/ixchio/nakedbox"
+readme = "README.md"
+keywords = ["ai-agents", "sandbox", "mcp", "microvm", "browser"]
+
+[dependencies]
+serde_json = "1"
+libc = "0.2"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+webpki-roots = "1"
+miniz_oxide = "0.8"
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
+[workspace]
+exclude = ["guest"]

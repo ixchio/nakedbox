@@ -1,0 +1,39 @@
+#!/bin/sh
+# nakedbox init: a tiny computer for AI agents
+export PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin
+mount -t proc proc /proc
+mount -t sysfs sys /sys
+mount -t devtmpfs dev /dev 2>/dev/null
+mkdir -p /dev/pts /dev/shm /run
+mount -t devpts -o gid=5,mode=620 devpts /dev/pts
+mount -t tmpfs -o mode=1777 shm /dev/shm
+chmod 755 /
+hostname nakedbox
+ip link set lo up
+CMD=" $(cat /proc/cmdline) "
+: > /etc/nakedbox/env
+NET="off (the box cannot reach any network)"
+if [ -e /sys/class/net/eth0 ]; then
+  ip link set eth0 up
+  ip addr add 10.0.2.15/24 dev eth0
+  ip route add default via 10.0.2.2 dev eth0
+  echo "nameserver 10.0.2.3" > /etc/resolv.conf
+  case "$CMD" in *" nb.net=proxy "*)
+    P=http://10.0.2.100:3128
+    for k in http_proxy https_proxy HTTP_PROXY HTTPS_PROXY; do echo "$k=$P" >> /etc/nakedbox/env; done
+    echo "no_proxy=localhost,127.0.0.1,10.0.2.15" >> /etc/nakedbox/env
+    echo "NO_PROXY=localhost,127.0.0.1,10.0.2.15" >> /etc/nakedbox/env
+    NET="internet through the nakedbox door (your computer and local network are blocked)";;
+  esac
+fi
+echo "$NET" > /run/net
+MODE=shell
+case "$CMD" in *" nb.mode=agent "*) MODE=agent;; *" nb.mode=tab "*) MODE=tab;; esac
+{
+  echo "::respawn:/sbin/nakedboxd /dev/ttyS1"
+  case $MODE in
+    shell) echo "ttyS0::once:/etc/nakedbox/console poweroff";;
+    tab) echo "ttyS0::respawn:/etc/nakedbox/console";;
+  esac
+} > /etc/inittab
+exec /sbin/init

@@ -1,0 +1,18 @@
+[package]
+name = "nakedboxd"
+version = "0.1.0"
+edition = "2021"
+description = "The brain inside nakedbox: runs commands, files, checkpoints, rewind and the browser for an AI agent"
+license = "MIT"
+
+[dependencies]
+serde_json = "1"
+libc = "0.2"
+similar = { version = "2", default-features = false, features = ["text"] }
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

@@ -1,0 +1,8 @@
+#!/bin/sh
+# nakedbox: go through the door for the internet, but straight to servers inside the box.
+for a in "$@"; do
+  case "$a" in
+    *://127.*|*://localhost|*://localhost[:/]*|*://10.0.2.15*|127.*|localhost|localhost[:/]*) exec /bin/busybox wget -Y off "$@";;
+  esac
+done
+exec /bin/busybox wget "$@"

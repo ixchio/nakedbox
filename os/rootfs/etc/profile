@@ -1,0 +1,7 @@
+export PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin
+export TERM=${TERM:-xterm}
+[ -f /etc/nakedbox/env ] && { set -a; . /etc/nakedbox/env; set +a; }
+if [ "$(id -u)" = 0 ]; then PS1='\[\e[1;35m\]root@nakedbox\[\e[0m\]:\w# '; else PS1='\[\e[1;32m\]\u@nakedbox\[\e[0m\]:\w$ '; fi
+alias ll='ls -la'
+# servers inside the box are reached directly, the internet through the nakedbox door
+wget() { /usr/bin/wget "$@"; }

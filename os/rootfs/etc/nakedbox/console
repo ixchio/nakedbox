@@ -1,0 +1,12 @@
+#!/bin/sh
+cat /etc/motd
+printf ' booted in %s s · network: %s\n' "$(cut -d' ' -f1 /proc/uptime)" "$(cat /run/net)"
+case " $(cat /proc/cmdline) " in
+  *" nb.mode=tab "*) echo ' try: ls /  ·  ps  ·  nakedeye http://127.0.0.1:8080/ (once the demo runs)';;
+  *" nb.net=proxy "*) echo ' try: nakedeye example.com  ·  wget -qO- https://pypi.org/simple/ | head'; echo ' type exit to leave';;
+  *) echo ' type exit to leave';;
+esac
+echo
+cd /root
+/bin/sh -l
+[ "$1" = poweroff ] && reboot -f

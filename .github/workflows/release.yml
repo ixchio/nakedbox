@@ -1,0 +1,96 @@
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Version tag to create, like v0.1.0"
+        required: true
+        default: "v0.1.0"
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-latest,    target: x86_64-unknown-linux-musl,  name: nakedbox-linux-x86_64 }
+          - { os: ubuntu-24.04-arm, target: aarch64-unknown-linux-musl, name: nakedbox-linux-arm64 }
+          - { os: macos-latest,     target: aarch64-apple-darwin,       name: nakedbox-macos-arm64 }
+          - { os: macos-latest,     target: x86_64-apple-darwin,        name: nakedbox-macos-x86_64 }
+    runs-on: ${{ matrix.os }}
+    steps:
+      # this repository uses SHA-256 object ids, which actions/checkout does not support yet
+      - name: checkout
+        shell: bash
+        run: |
+          git init -q --object-format=sha256 .
+          git remote add origin "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}"
+          git fetch -q --depth 1 origin "${{ github.sha }}"
+          git checkout -q FETCH_HEAD
+      - run: rustup target add ${{ matrix.target }}
+      - if: contains(matrix.target, 'musl')
+        run: sudo apt-get update && sudo apt-get install -y musl-tools qemu-system-x86
+      - name: build
+        shell: bash
+        env:
+          RUSTFLAGS: ${{ contains(matrix.target, 'musl') && '-C relocation-model=static -C target-feature=+crt-static' || '' }}
+        run: |
+          cargo build --release --locked --target ${{ matrix.target }}
+          mkdir -p out
+          cp target/${{ matrix.target }}/release/nakedbox out/${{ matrix.name }}
+          ls -l out
+      # boot a real box with the file we are about to publish (macOS Intel is cross-built, so it is not run here)
+      - if: matrix.target == 'aarch64-apple-darwin'
+        run: brew install qemu
+      - if: matrix.target != 'x86_64-apple-darwin'
+        name: smoke test
+        shell: bash
+        run: |
+          ./out/${{ matrix.name }} doctor
+          ./out/${{ matrix.name }} run 'echo box ok; uname -m' | tee smoke.txt
+          grep -q "box ok" smoke.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.name }}
+          path: out/${{ matrix.name }}
+
+  release:
+    needs: build
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: out
+          merge-multiple: true
+      - run: cd out && sha256sum * > SHA256SUMS && ls -l
+      - name: release notes
+        run: |
+          {
+            echo "A tiny computer for AI agents: a whole Linux box with a shell, 250 tools and the nakedeye browser, in one file. Boots in about a second. Undo every step, rewind, and a network door that keeps agents off your computer."
+            echo
+            echo "**Install (macOS / Linux):** \`curl -fsSL https://raw.githubusercontent.com/${{ github.repository }}/main/install.sh | sh\`"
+            echo
+            echo "**Give it to Claude Code:** \`claude mcp add nakedbox -- nakedbox mcp\`"
+            echo
+            echo "Needs QEMU: \`sudo apt install qemu-system-x86\` or \`brew install qemu\`."
+            echo
+            echo "| File | Size |"
+            echo "|---|---:|"
+            for f in out/nakedbox-*; do echo "| $(basename $f) | $(( $(stat -c %s $f) / 1024 )) KB |"; done
+          } > notes.md
+          cat notes.md
+      - uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.event.inputs.tag || github.ref_name }}
+          target_commitish: ${{ github.sha }}
+          name: nakedbox ${{ github.event.inputs.tag || github.ref_name }}
+          body_path: notes.md
+          make_latest: true
+          files: out/*
