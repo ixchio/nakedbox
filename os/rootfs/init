@@ -8,9 +8,17 @@ mkdir -p /dev/pts /dev/shm /run
 mount -t devpts -o gid=5,mode=620 devpts /dev/pts
 mount -t tmpfs -o mode=1777 shm /dev/shm
 chmod 755 /
-hostname nakedbox
+# (shell built-ins only here: each helper program started this early costs boot time)
+read -r CMD < /proc/cmdline
+NAME=
+set -f
+for w in $CMD; do case "$w" in nb.name=*) NAME=${w#nb.name=};; esac; done
+set +f
+case "$NAME" in *[!a-z0-9-]*) NAME=;; esac
+CMD=" $CMD "
+echo "${NAME:-nakedbox}" > /proc/sys/kernel/hostname
+[ -n "$NAME" ] && echo "127.0.0.1 $NAME" >> /etc/hosts
 ip link set lo up
-CMD=" $(cat /proc/cmdline) "
 : > /etc/nakedbox/env
 NET="off (the box cannot reach any network)"
 if [ -e /sys/class/net/eth0 ]; then
@@ -27,13 +35,37 @@ if [ -e /sys/class/net/eth0 ]; then
   esac
 fi
 echo "$NET" > /run/net
+# The box's own disk, if it has one: /work lives there, so files survive a restart.
+DISK=memory
+if [ -b /dev/vda ]; then
+  if [ "$(dd if=/dev/vda bs=4096 count=16 2>/dev/null | tr -d '\000' | wc -c)" = 0 ]; then
+    # one inode per 32 KB, at most 256k inodes, so even a huge disk formats in a moment
+    SZ=$(blockdev --getsize64 /dev/vda)
+    RATIO=$((SZ / 262144)); [ "$RATIO" -lt 32768 ] && RATIO=32768; [ "$RATIO" -gt 4194304 ] && RATIO=4194304
+    mke2fs -L nakedbox -m 0 -i "$RATIO" -I 128 /dev/vda >/dev/null 2>&1 && FRESH=1
+    # formatting leaves the disk's empty tables in memory: let go of them
+    echo 1 > /proc/sys/vm/drop_caches
+  fi
+  if mount -t ext2 -o noatime /dev/vda /work 2>/dev/null; then
+    [ -n "$FRESH" ] && rmdir /work/lost+found 2>/dev/null
+    chown 1000:1000 /work
+    chmod 755 /work
+    DISK=disk
+    # a box can be cut off at any moment: do not hold changed files in memory for long
+    echo 300 > /proc/sys/vm/dirty_expire_centisecs
+    echo 100 > /proc/sys/vm/dirty_writeback_centisecs
+  else
+    echo "nakedbox: the box's disk could not be mounted, /work is in memory" > /dev/console
+  fi
+fi
+echo "$DISK" > /run/disk
 MODE=shell
-case "$CMD" in *" nb.mode=agent "*) MODE=agent;; *" nb.mode=tab "*) MODE=tab;; esac
+case "$CMD" in *" nb.mode=agent "*) MODE=agent;; *" nb.mode=tab "*) MODE=tab;; *" nb.mode=box "*) MODE=box;; esac
 {
   echo "::respawn:/sbin/nakedboxd /dev/ttyS1"
   case $MODE in
     shell) echo "ttyS0::once:/etc/nakedbox/console poweroff";;
-    tab) echo "ttyS0::respawn:/etc/nakedbox/console";;
+    tab|box) echo "ttyS0::respawn:/etc/nakedbox/console";;
   esac
 } > /etc/inittab
 exec /sbin/init

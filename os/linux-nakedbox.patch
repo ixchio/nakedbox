@@ -1,0 +1,40 @@
+--- a/arch/x86/kernel/apic/apic.c
++++ b/arch/x86/kernel/apic/apic.c
+@@ -197,6 +197,21 @@ static struct resource lapic_resource =
+ 
+ unsigned int lapic_timer_period = 0;
+ 
++/*
++ * nakedbox: the emulator's timer chip runs at a known speed, so a box is told
++ * that speed and need not measure it at boot. Measuring takes 0.2 s, and it
++ * goes wrong when many boxes start at the same moment (see os/build.sh).
++ */
++static int __init nb_apic_hz(char *arg)
++{
++	unsigned long hz;
++
++	if (arg && !kstrtoul(arg, 0, &hz) && hz >= 1000000 && hz <= 4000000000UL)
++		lapic_timer_period = hz / HZ;
++	return 0;
++}
++early_param("nb.apic_hz", nb_apic_hz);
++
+ static void apic_pm_activate(void);
+ 
+ /*
+--- a/arch/x86/mm/init.c
++++ b/arch/x86/mm/init.c
+@@ -976,8 +976,11 @@ void __ref free_initmem(void)
+ 
+ 	mem_encrypt_free_decrypted_mem();
+ 
+-	free_kernel_image_pages("unused kernel image (initmem)",
+-				&__init_begin, &__init_end);
++	/*
++	 * nakedbox: the kernel's start-up code (about 340 KB) is kept instead of
++	 * being handed back as free memory. On an emulated CPU, overwriting pages
++	 * that held running code is very slow: about 0.15 s of every boot.
++	 */
+ }
+ 
+ #ifdef CONFIG_BLK_DEV_INITRD

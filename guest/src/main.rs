@@ -69,8 +69,16 @@ struct Snap {
 
 struct Snaps {
     blobs: HashMap<u64, Arc<Vec<u8>>>,
+    /// bytes held in `blobs`
+    used: usize,
+    /// soft limit for kept copies (old automatic checkpoints are dropped above it)
+    cap: usize,
+    /// when the agent is not root, files it cannot change are not copied
+    skip_base: bool,
     list: Vec<Snap>,
     cache: Option<Arc<Tree>>,
+    /// the second in which the look that filled `cache` began (a little early, to be safe)
+    cache_at: i64,
     last_post: Option<Arc<Tree>>,
     step: u64,
     undo_base: Option<u64>,
@@ -87,20 +95,26 @@ fn fnv(data: &[u8]) -> u64 {
 }
 
 impl Snaps {
-    fn new() -> Self {
-        Snaps { blobs: HashMap::new(), list: vec![], cache: None, last_post: None, step: 0, undo_base: None }
+    fn new(cap: usize, skip_base: bool) -> Self {
+        Snaps { blobs: HashMap::new(), used: 0, cap, skip_base, list: vec![], cache: None, cache_at: i64::MIN, last_post: None, step: 0, undo_base: None }
     }
 
     fn walk(&mut self) -> Arc<Tree> {
         let mut t = Tree::new();
         let prev = self.cache.clone();
-        self.walk_dir("/", &mut t, prev.as_deref());
+        let began = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0);
+        let trust = self.cache_at;
+        self.walk_dir("/", &mut t, prev.as_deref(), trust);
         let t = Arc::new(t);
         self.cache = Some(t.clone());
+        self.cache_at = (began - 0.05).floor() as i64;
         t
     }
 
-    fn walk_dir(&mut self, dir: &str, t: &mut Tree, prev: Option<&Tree>) {
+    /// `trust`: a file whose time stamps are older than this second is unchanged if its stamps
+    /// are. A newer one is read again: a disk keeps time stamps to the second (memory to a few
+    /// milliseconds), so two quick writes in a row can leave the very same stamp.
+    fn walk_dir(&mut self, dir: &str, t: &mut Tree, prev: Option<&Tree>, trust: i64) {
         let Ok(rd) = fs::read_dir(dir) else { return };
         let names: Vec<_> = rd.filter_map(|e| e.ok()).map(|e| e.file_name()).collect();
         for name in names {
@@ -123,7 +137,7 @@ impl Snaps {
             if ft.is_dir() {
                 e.kind = Kind::Dir;
                 t.insert(path.clone(), e);
-                self.walk_dir(&path, t, prev);
+                self.walk_dir(&path, t, prev, trust);
                 continue;
             }
             if ft.is_symlink() {
@@ -132,7 +146,7 @@ impl Snaps {
                 let size = md.len();
                 let reuse = prev
                     .and_then(|p| p.get(&path))
-                    .filter(|p| p.ino == e.ino && p.mt == e.mt && p.ct == e.ct)
+                    .filter(|p| p.ino == e.ino && p.mt == e.mt && p.ct == e.ct && e.mt.0 < trust && e.ct.0 < trust)
                     .and_then(|p| match &p.kind {
                         Kind::File { size: s, kept, hash } if *s == size && (!*kept || self.blobs.contains_key(hash)) => {
                             Some(p.kind.clone())
@@ -150,7 +164,14 @@ impl Snaps {
 
     fn capture(&mut self, path: &str, md: &fs::Metadata) -> Kind {
         let size = md.len();
-        if size > BIG {
+        // The agent cannot change root's read-only files outside its own folders, so a
+        // copy of them would only cost memory. With --root everything is kept.
+        let base = self.skip_base
+            && md.uid() == 0
+            && md.mode() & 0o022 == 0
+            && !(path.starts_with("/work/") || path.starts_with("/home/") || path.starts_with("/tmp/"));
+        // Hard stop at twice the soft limit, so a huge disk cannot eat the box's memory.
+        if size > BIG || base || self.used + size as usize > 2 * self.cap {
             let mut key = Vec::new();
             for x in [size as i64, md.mtime(), md.mtime_nsec(), md.ino() as i64] {
                 key.extend_from_slice(&x.to_le_bytes());
@@ -161,7 +182,10 @@ impl Snaps {
             Ok(data) => {
                 let h = fnv(&data);
                 let size = data.len() as u64;
-                self.blobs.entry(h).or_insert_with(|| Arc::new(data));
+                if !self.blobs.contains_key(&h) {
+                    self.used += data.len();
+                    self.blobs.insert(h, Arc::new(data));
+                }
                 Kind::File { hash: h, size, kept: true }
             }
             Err(_) => Kind::File { hash: 0, size, kept: false },
@@ -179,14 +203,14 @@ impl Snaps {
     }
 
     fn bytes(&self) -> usize {
-        self.blobs.values().map(|b| b.len()).sum()
+        self.used
     }
 
     fn prune(&mut self) {
         loop {
             let autos: Vec<usize> = self.list.iter().enumerate().filter(|(_, s)| s.step > 0).map(|(i, _)| i).collect();
             let over_count = autos.len() > KEEP_STEPS;
-            let over_bytes = autos.len() > 1 && self.bytes() > STORE_CAP;
+            let over_bytes = autos.len() > 1 && self.bytes() > self.cap;
             if !(over_count || over_bytes) {
                 break;
             }
@@ -206,6 +230,7 @@ impl Snaps {
             }
         }
         self.blobs.retain(|h, _| live.contains(h));
+        self.used = self.blobs.values().map(|b| b.len()).sum();
     }
 
     fn find(&self, name: &str) -> Option<&Snap> {
@@ -262,7 +287,7 @@ impl Snaps {
                 Kind::File { kept, .. } => {
                     if !same {
                         if !*kept {
-                            failed.push(format!("{p}: too big to keep in a checkpoint"));
+                            failed.push(format!("{p}: not kept in checkpoints (too big, or the copy budget was full)"));
                             continue;
                         }
                         if let Some(b) = self.blob(&t.kind) {
@@ -470,6 +495,16 @@ fn read_env_file() -> Vec<(String, String)> {
         .collect()
 }
 
+/// Memory for checkpoint copies: nb.store=MB on the kernel command line, else 160 MB.
+fn store_cap() -> usize {
+    let c = fs::read_to_string("/proc/cmdline").unwrap_or_default();
+    c.split_whitespace()
+        .find_map(|w| w.strip_prefix("nb.store="))
+        .and_then(|v| v.parse::<usize>().ok())
+        .map(|mb| mb.clamp(8, 4096) << 20)
+        .unwrap_or(STORE_CAP)
+}
+
 fn cmdline_has(flag: &str) -> bool {
     fs::read_to_string("/proc/cmdline").unwrap_or_default().split_whitespace().any(|w| w == flag)
 }
@@ -643,6 +678,8 @@ struct State {
     timeline: Mutex<Vec<Value>>,
     env: Vec<(String, String)>,
     allow_root: bool,
+    /// /work is on the box's own disk (not in memory)
+    on_disk: bool,
     started: Instant,
 }
 
@@ -1025,12 +1062,14 @@ fn op_info(st: &State) -> Result<Value, String> {
         mem.lines().find(|l| l.starts_with(k)).and_then(|l| l.split_whitespace().nth(1)).and_then(|x| x.parse().ok()).unwrap_or(0)
     };
     let mut sv: libc::statvfs = unsafe { std::mem::zeroed() };
-    let root = std::ffi::CString::new("/").unwrap();
+    let root = std::ffi::CString::new("/work").unwrap();
     let (dtot, dfree) = if unsafe { libc::statvfs(root.as_ptr(), &mut sv) } == 0 {
         ((sv.f_blocks as u64 * sv.f_frsize as u64) / 1024, (sv.f_bavail as u64 * sv.f_frsize as u64) / 1024)
     } else {
         (0, 0)
     };
+    let disk_kind = fs::read_to_string("/run/disk").unwrap_or_default().trim().to_string();
+    let cpus = fs::read_to_string("/proc/cpuinfo").unwrap_or_default().lines().filter(|l| l.starts_with("processor")).count();
     let procs = fs::read_dir("/proc").map(|r| r.flatten().filter(|e| e.file_name().to_str().map(|s| s.parse::<u32>().is_ok()).unwrap_or(false)).count()).unwrap_or(0);
     let s = st.snaps.lock().unwrap();
     Ok(json!({
@@ -1039,7 +1078,11 @@ fn op_info(st: &State) -> Result<Value, String> {
         "arch": "i686 (32-bit x86)",
         "uptime_ms": uptime_ms(),
         "memory_mb": {"total": kb("MemTotal:") / 1024, "available": kb("MemAvailable:") / 1024},
-        "disk_mb": {"total": dtot / 1024, "free": dfree / 1024, "note": "the whole disk lives in memory"},
+        "disk_mb": {"total": dtot / 1024, "free": dfree / 1024, "kind": if disk_kind == "disk" { "disk" } else { "memory" },
+            "note": if disk_kind == "disk" { "/work is on the box's own disk and survives restarts" } else { "the whole disk lives in memory" }},
+        "cpus": cpus,
+        "hostname": fs::read_to_string("/proc/sys/kernel/hostname").unwrap_or_default().trim(),
+        "checkpoint_mb": {"used": s.used >> 20, "limit": s.cap >> 20},
         "network": fs::read_to_string("/run/net").unwrap_or_default().trim(),
         "processes": procs,
         "you_are": "agent (uid 1000), home /home/agent, work folder /work",
@@ -1056,8 +1099,28 @@ fn op_timeline(st: &State, r: &Value) -> Result<Value, String> {
     Ok(json!({"timeline": t[start..].to_vec(), "total": t.len()}))
 }
 
+/// Write /work out to the box's disk now. A box can be cut off at any moment (its
+/// computer shuts down, the emulator is killed), and without this the last half
+/// minute of finished work would still be only in memory.
+fn flush_work() {
+    if let Ok(f) = File::open("/work") {
+        unsafe {
+            libc::syncfs(f.as_raw_fd());
+        }
+    }
+}
+
 fn handle(st: &State, r: &Value) -> Result<Value, String> {
-    match s(r, "op").unwrap_or("") {
+    let op = s(r, "op").unwrap_or("");
+    let out = handle_op(st, op, r);
+    if st.on_disk && matches!(op, "run" | "write" | "rewind" | "undo") {
+        flush_work();
+    }
+    out
+}
+
+fn handle_op(st: &State, op: &str, r: &Value) -> Result<Value, String> {
+    match op {
         "ping" | "hello" => Ok(json!({"pong": true, "version": VERSION, "uptime_ms": uptime_ms()})),
         "run" => op_run(st, r),
         "read" => op_read(st, r),
@@ -1074,6 +1137,11 @@ fn handle(st: &State, r: &Value) -> Result<Value, String> {
             std::thread::spawn(|| {
                 std::thread::sleep(Duration::from_millis(100));
                 unsafe {
+                    // Stop every program, write everything out and close the disk cleanly.
+                    libc::kill(-1, libc::SIGKILL);
+                    libc::sync();
+                    let work = std::ffi::CString::new("/work").unwrap();
+                    libc::mount(std::ptr::null(), work.as_ptr(), std::ptr::null(), libc::MS_REMOUNT | libc::MS_RDONLY, std::ptr::null());
                     libc::sync();
                     libc::reboot(libc::RB_AUTOBOOT);
                 }
@@ -1207,13 +1275,14 @@ fn main() {
     make_raw(port.as_raw_fd());
     let st = Arc::new(State {
         out: Mutex::new(port.try_clone().expect("dup port")),
-        snaps: Mutex::new(Snaps::new()),
+        snaps: Mutex::new(Snaps::new(store_cap(), !cmdline_has("nb.root=1"))),
         step_lock: Mutex::new(()),
         browser: Mutex::new(None),
         browser_pid: AtomicU32::new(0),
         timeline: Mutex::new(vec![]),
         env: read_env_file(),
         allow_root: cmdline_has("nb.root=1"),
+        on_disk: fs::read_to_string("/run/disk").map(|s| s.trim() == "disk").unwrap_or(false),
         started: Instant::now(),
     });
     let t0 = Instant::now();

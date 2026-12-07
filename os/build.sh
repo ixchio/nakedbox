@@ -14,17 +14,29 @@ mkdir -p "$WORK"
 if [ "${1:-}" = deps ]; then
   dpkg --add-architecture i386
   apt-get update
-  apt-get install -y linux-source-$KVER gcc-multilib flex bison bc libelf-dev cpio gzip musl-tools
+  apt-get install -y linux-source-$KVER gcc-multilib flex bison bc libelf-dev cpio gzip musl-tools patch
   (cd "$WORK" && apt-get download busybox-static:i386)
   exit 0
 fi
 
 # 1. Linux 6.8 for 32-bit x86, tiny config (see os/kernel-fragment.config for what is on)
-if [ ! -f "$WORK/linux/arch/x86/boot/bzImage" ] || [ "$ROOT/os/kernel.config" -nt "$WORK/linux/arch/x86/boot/bzImage" ]; then
-  if [ ! -d "$WORK/linux" ]; then
-    tar xjf /usr/src/linux-source-$KVER/linux-source-$KVER.tar.bz2 -C "$WORK"
-    mv "$WORK/linux-source-$KVER" "$WORK/linux"
+if [ ! -d "$WORK/linux" ]; then
+  tar xjf /usr/src/linux-source-$KVER/linux-source-$KVER.tar.bz2 -C "$WORK"
+  mv "$WORK/linux-source-$KVER" "$WORK/linux"
+fi
+# Two small changes to the kernel's source, both for start-up time on computers without hardware
+# speedup: the box is told its timer's speed instead of measuring it, and it keeps its start-up
+# code instead of overwriting it. The reasons are written in os/linux-nakedbox.patch.
+if ! cmp -s "$ROOT/os/linux-nakedbox.patch" "$WORK/linux/.nakedbox-patch"; then
+  if [ -f "$WORK/linux/.nakedbox-patch" ]; then
+    echo "os/build.sh: os/linux-nakedbox.patch changed. Delete $WORK/linux and run this again." >&2
+    exit 1
   fi
+  patch -p1 --forward -d "$WORK/linux" < "$ROOT/os/linux-nakedbox.patch"
+  cp "$ROOT/os/linux-nakedbox.patch" "$WORK/linux/.nakedbox-patch"
+  rm -f "$WORK/linux/arch/x86/boot/bzImage"
+fi
+if [ ! -f "$WORK/linux/arch/x86/boot/bzImage" ] || [ "$ROOT/os/kernel.config" -nt "$WORK/linux/arch/x86/boot/bzImage" ]; then
   cp "$ROOT/os/kernel.config" "$WORK/linux/.config"
   make -C "$WORK/linux" ARCH=i386 olddefconfig >/dev/null
   make -C "$WORK/linux" ARCH=i386 -j"$(nproc)" bzImage
@@ -57,5 +69,7 @@ gzip -9 -n -c "$WORK/initramfs.cpio" > "$ROOT/image/initramfs.cpio.gz"
 cp "$WORK/linux/arch/x86/boot/bzImage" "$ROOT/image/bzImage"
 cp "$ROOT/image/bzImage" "$ROOT/docs/nb-kernel.wasm"
 cp "$ROOT/image/initramfs.cpio.gz" "$ROOT/docs/nb-disk.wasm"
+# the tab demo shows download progress against these sizes
+sed -i "s/^const SIZES = {.*};$/const SIZES = {'nb-kernel.wasm': $(stat -c %s "$ROOT/image/bzImage"), 'nb-disk.wasm': $(stat -c %s "$ROOT/image/initramfs.cpio.gz")};/" "$ROOT/docs/index.html"
 ls -l "$ROOT/image"
 echo "Now build nakedbox itself: cargo build --release"

@@ -34,41 +34,24 @@ pub fn local(t: f64, fmt: &str) -> String {
 pub struct Flight {
     file: Option<File>,
     pub path: PathBuf,
-    net_off: u64,
 }
 
-impl Flight {
-    pub fn new(meta: Value) -> Flight {
-        let d = dir();
-        let _ = fs::create_dir_all(&d);
-        let path = d.join(format!("{}-{}.jsonl", local(now(), "%Y%m%d-%H%M%S"), std::process::id()));
-        let mut file = OpenOptions::new().create(true).append(true).open(&path).ok();
-        if let Some(f) = file.as_mut() {
-            let mut m = meta;
-            m["flight"] = json!("nakedbox");
-            m["t"] = json!(now());
-            let _ = writeln!(f, "{m}");
-        }
-        Flight { file, path, net_off: 0 }
-    }
+/// Reads the door's log of a box's network requests, a little at a time.
+#[derive(Default)]
+pub struct NetTail {
+    off: u64,
+}
 
-    pub fn record(&mut self, mut v: Value) {
-        v["t"] = json!(now());
-        if let Some(f) = self.file.as_mut() {
-            let _ = writeln!(f, "{v}");
-            let _ = f.flush();
-        }
-    }
-
+impl NetTail {
     /// Requests the box made through its door since the last call.
-    pub fn take_net(&mut self, rundir: &Path) -> Vec<Value> {
+    pub fn take(&mut self, rundir: &Path) -> Vec<Value> {
         let p = rundir.join("net.jsonl");
         let Ok(mut f) = File::open(&p) else { return vec![] };
         let len = f.metadata().map(|m| m.len()).unwrap_or(0);
-        if len < self.net_off {
-            self.net_off = 0;
+        if len < self.off {
+            self.off = 0;
         }
-        if f.seek(SeekFrom::Start(self.net_off)).is_err() {
+        if f.seek(SeekFrom::Start(self.off)).is_err() {
             return vec![];
         }
         let mut s = String::new();
@@ -84,12 +67,40 @@ impl Flight {
                 out.push(v);
             }
         }
-        self.net_off += used as u64;
+        self.off += used as u64;
         out
     }
 
-    pub fn reset_net(&mut self) {
-        self.net_off = 0;
+    pub fn reset(&mut self) {
+        self.off = 0;
+    }
+}
+
+impl Flight {
+    pub fn new(meta: Value) -> Flight {
+        let d = dir();
+        let _ = fs::create_dir_all(&d);
+        let tag = match meta["box"].as_str() {
+            Some(b) => format!("{b}-{}", std::process::id()),
+            None => std::process::id().to_string(),
+        };
+        let path = d.join(format!("{}-{tag}.jsonl", local(now(), "%Y%m%d-%H%M%S")));
+        let mut file = OpenOptions::new().create(true).append(true).open(&path).ok();
+        if let Some(f) = file.as_mut() {
+            let mut m = meta;
+            m["flight"] = json!("nakedbox");
+            m["t"] = json!(now());
+            let _ = writeln!(f, "{m}");
+        }
+        Flight { file, path }
+    }
+
+    pub fn record(&mut self, mut v: Value) {
+        v["t"] = json!(now());
+        if let Some(f) = self.file.as_mut() {
+            let _ = writeln!(f, "{v}");
+            let _ = f.flush();
+        }
     }
 }
 
@@ -136,7 +147,7 @@ pub fn list() -> i32 {
     for p in v.iter().rev().take(30) {
         let s = fs::read_to_string(p).unwrap_or_default();
         let steps = s.lines().count().saturating_sub(1);
-        println!("{}  {} steps", p.display(), steps);
+        println!("{}  {} step{}", p.display(), steps, if steps == 1 { "" } else { "s" });
     }
     println!("\nShow one with: nakedbox replay <file>   (no file = the latest)");
     0
@@ -171,6 +182,9 @@ pub fn replay(path: Option<&str>) -> i32 {
                 paint("1;35", "nakedbox flight recorder"),
                 paint("2", &format!("{}  ·  {}", local(t, "%Y-%m-%d %H:%M:%S"), p.display()))
             );
+            if let Some(b) = v["box"].as_str() {
+                println!("  box: {b}");
+            }
             if let Some(c) = v["client"].as_str() {
                 println!("  agent: {c}");
             }
@@ -184,14 +198,16 @@ pub fn replay(path: Option<&str>) -> i32 {
         let what = v["what"].as_str().unwrap_or("");
         let res = v["result"].as_str().unwrap_or("");
         let mark = if ok { paint("32", "✓") } else { paint("31", "✗") };
+        let who = v["who"].as_str().map(|w| format!("  [{w}]")).unwrap_or_default();
         println!(
-            "{} {:>3}  {}  {:<12} {}  {}",
+            "{} {:>3}  {}  {:<12} {}  {}{}",
             mark,
             n,
             paint("2", &local(t, "%H:%M:%S")),
             paint("1", tool),
             short(what, 70),
-            paint("2", &format!("{ms} ms"))
+            paint("2", &format!("{ms} ms")),
+            paint("2", &who)
         );
         if !res.is_empty() {
             println!("        {}", paint("36", &short(res, 100)));

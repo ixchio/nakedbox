@@ -1,8 +1,11 @@
 //! nakedbox: a tiny computer for AI agents.
 
+mod bench;
+mod fleet;
 mod flight;
 mod image;
 mod mcp;
+mod panel;
 mod proxy;
 mod vm;
 
@@ -52,28 +55,69 @@ pub fn unb64(s: &str) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
+/// `nakedbox ls | head` closes our output early. Leave quietly then, instead of with a crash report.
+fn quiet_when_output_closes() {
+    let default = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let p = info.payload();
+        let msg = p.downcast_ref::<String>().map(String::as_str).or_else(|| p.downcast_ref::<&str>().copied()).unwrap_or("");
+        if msg.starts_with("failed printing to stdout") {
+            std::process::exit(141);
+        }
+        default(info);
+    }));
+}
+
+/// Print what a command in a box wrote. A reader that has gone away (… | head) is not an error.
+pub fn emit(out: &str, err: &str) {
+    use std::io::Write;
+    let mut o = std::io::stdout();
+    let _ = o.write_all(out.as_bytes()).and_then(|_| o.flush());
+    let _ = std::io::stderr().write_all(err.as_bytes());
+}
+
 fn help() {
     print!(
-        "nakedbox {VERSION}: a tiny computer for AI agents.
+        "nakedbox {VERSION}: tiny computers for AI agents.
 
-A whole Linux box in one file: boots in about a second, has a shell, 270 tools
-and nakedeye (a browser that strips hidden prompt-injection text). Agents get
-undo for every step, checkpoints and rewind, and a flight recorder on YOUR
-computer. The box can reach the internet but never your computer or your home
-network.
+Each box is a whole Linux computer that boots in about a second: a shell, 270
+tools and nakedeye (a browser that strips hidden prompt-injection text). You
+choose its CPUs, memory and disk. Agents get undo for every step, checkpoints
+and rewind, and a flight recorder on YOUR computer. A box can reach the
+internet but never your computer, your home network or the other boxes.
 
-USAGE
-  nakedbox                 open a box and get its shell (type exit to leave)
-  nakedbox run '<cmd>'     start a box, run one command as the agent, print it
+ONE BOX, RIGHT NOW
+  nakedbox                 open a throwaway box and get its shell (exit leaves)
+  nakedbox run '<cmd>'     start a throwaway box, run one command, print it
   nakedbox mcp             MCP server: give Claude Code, Cursor, Codex... a box
+
+YOUR OWN BOXES (they keep running in the background and keep their files)
+  nakedbox new [NAME]      make a box and start it
+      --cpus N --mem SIZE --disk SIZE   e.g. --cpus 2 --mem 1G --disk 20G
+      --count N            make N boxes at once (NAME-1, NAME-2, ...)
+  nakedbox ls              every box: what it is doing and what it uses
+  nakedbox panel           live control panel in your browser
+  nakedbox sh NAME         your shell inside a box (Ctrl-] leaves it running)
+  nakedbox run --box NAME '<cmd>'
+  nakedbox mcp --box NAME  give an agent this box
+  nakedbox expose NAME PORT  open a port of the box on this computer
+  nakedbox pause|resume|stop|start|restart NAME... (or --all)
+  nakedbox set NAME --cpus N --mem SIZE   new sizes from the next start
+  nakedbox rm NAME...      delete boxes and their disks (or --all)
+  nakedbox bench           how many boxes this computer really runs at once
+
+ALSO
   nakedbox replay [FILE]   show what an agent did (latest recording if no FILE)
   nakedbox flights         list recordings
   nakedbox doctor          check this computer can run boxes
 
 OPTIONS
+  --cpus N                 CPUs for the box (1 to 8, default 1)
+  --mem SIZE               memory (64M to 3G, default 256M)
+  --disk SIZE              its own disk, sparse (default: in memory for
+                           throwaway boxes, 2G for boxes you make)
   --no-net                 no network at all
   --allow HOST[:PORT]      let the box reach this blocked host (e.g. localhost:3000)
-  --mem MB                 memory for the box (default 256)
   --root                   let the agent run commands as root inside the box
   --share DIR              folder for copy_in/copy_out (default: where you start it)
 
@@ -105,8 +149,10 @@ fn doctor(o: &Opts) -> i32 {
             "kvm" => "hardware speedup (KVM)".to_string(),
             "hvf" => "hardware speedup (Hypervisor.framework)".to_string(),
             _ =>
-                if cfg!(target_os = "linux") {
+                if cfg!(target_os = "linux") && cfg!(target_arch = "x86_64") && std::path::Path::new("/dev/kvm").exists() {
                     "emulated CPU (still about 1 s to boot). For more speed: sudo usermod -aG kvm $USER, then log in again".to_string()
+                } else if cfg!(target_os = "linux") && cfg!(target_arch = "x86_64") {
+                    "emulated CPU (still about 1 s to boot); this computer has no hardware speedup to offer (no /dev/kvm)".to_string()
                 } else {
                     "emulated CPU (still about 1 s to boot)".to_string()
                 },
@@ -114,7 +160,7 @@ fn doctor(o: &Opts) -> i32 {
     );
     print!("  test boot: ");
     match BoxVm::boot(o) {
-        Ok(mut b) => {
+        Ok(b) => {
             let r = b.call(json!({"op":"run","cmd":"uname -sr; echo hello from the box"}), Duration::from_secs(30));
             println!("ok in {} ms", b.boot_ms);
             if let Ok(v) = r {
@@ -152,7 +198,7 @@ fn doctor(o: &Opts) -> i32 {
 }
 
 fn run_once(o: &Opts, cmd: &str, timeout: f64, show_time: bool) -> i32 {
-    let mut b = match BoxVm::boot(o) {
+    let b = match BoxVm::boot(o) {
         Ok(b) => b,
         Err(e) => {
             eprintln!("nakedbox: {e}");
@@ -162,8 +208,7 @@ fn run_once(o: &Opts, cmd: &str, timeout: f64, show_time: bool) -> i32 {
     let r = b.call(json!({"op":"run","cmd":cmd,"timeout":timeout}), Duration::from_secs_f64(timeout + 30.0));
     let code = match r {
         Ok(v) => {
-            print!("{}", v["stdout"].as_str().unwrap_or(""));
-            eprint!("{}", v["stderr"].as_str().unwrap_or(""));
+            emit(v["stdout"].as_str().unwrap_or(""), v["stderr"].as_str().unwrap_or(""));
             if show_time {
                 eprintln!("[nakedbox] boot {} ms ({}), command {} ms", b.boot_ms, b.accel, v["ms"]);
             }
@@ -183,16 +228,36 @@ fn run_once(o: &Opts, cmd: &str, timeout: f64, show_time: bool) -> i32 {
     code
 }
 
+fn size_arg(flag: &str, v: &str) -> u64 {
+    vm::parse_mb(v).unwrap_or_else(|| {
+        eprintln!("nakedbox: {flag} {v}: give a size like 512M, 2G or 1T");
+        std::process::exit(2)
+    })
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    if args.first().map(|s| s.as_str()) == Some("__proxy") {
-        proxy::conn(args.get(1).map(|s| s.as_str()).unwrap_or("/tmp"));
-        return;
+    match args.first().map(|s| s.as_str()) {
+        Some("__proxy") => {
+            proxy::conn(args.get(1).map(|s| s.as_str()).unwrap_or("/tmp"));
+            return;
+        }
+        Some("__box") => std::process::exit(fleet::owner_main(args.get(1).map(|s| s.as_str()).unwrap_or(""))),
+        _ => {}
     }
+    quiet_when_output_closes();
     let mut o = Opts::default();
     let mut pos: Vec<String> = vec![];
     let mut timeout = 600.0;
     let mut show_time = false;
+    let mut count = 1u32;
+    let mut on_box: Option<String> = None;
+    let mut no_start = false;
+    let mut all = false;
+    let mut port: Option<u16> = None;
+    let mut max = 50u32;
+    let mut open = true;
+    let mut as_json = false;
     let mut i = 0;
     while i < args.len() {
         let a = &args[i];
@@ -206,7 +271,37 @@ fn main() {
         match a.as_str() {
             "--no-net" | "--offline" => o.net = false,
             "--allow" => o.allow.push(val()),
-            "--mem" => o.mem = val().parse().unwrap_or(256).clamp(64, 4096),
+            "--mem" | "--memory" | "--ram" => {
+                o.mem = size_arg(a, &val()).min(u32::MAX as u64) as u32;
+                o.mem_set = true;
+            }
+            "--cpus" | "--cpu" => {
+                let v = val();
+                o.cpus = v.parse().unwrap_or_else(|_| {
+                    eprintln!("nakedbox: --cpus {v}: give a number like 2");
+                    std::process::exit(2)
+                });
+                o.cpus_set = true;
+            }
+            "--disk" => {
+                let v = val();
+                o.disk_mb = if matches!(v.as_str(), "0" | "none" | "memory") { 0 } else { size_arg(a, &v) };
+                o.disk_set = true;
+            }
+            "--count" | "-n" => {
+                let v = val();
+                count = v.parse().unwrap_or_else(|_| {
+                    eprintln!("nakedbox: --count {v}: give a number like 10");
+                    std::process::exit(2)
+                });
+            }
+            "--box" => on_box = Some(val()),
+            "--no-start" => no_start = true,
+            "--all" | "-a" => all = true,
+            "--port" => port = val().parse().ok(),
+            "--max" => max = val().parse().unwrap_or(50).clamp(1, 500),
+            "--no-open" => open = false,
+            "--json" => as_json = true,
             "--root" => o.root = true,
             "--share" => o.share = PathBuf::from(val()),
             "--qemu" => o.qemu = Some(val()),
@@ -225,28 +320,69 @@ fn main() {
         }
         i += 1;
     }
-    let code = match pos.first().map(|s| s.as_str()) {
-        None | Some("shell") => match vm::interactive(&o) {
+    let cmd = pos.first().cloned().unwrap_or_default();
+    let rest: Vec<String> = pos.iter().skip(1).cloned().collect();
+    // sizes for a box made right now (a named box checks them when it is made)
+    if matches!(cmd.as_str(), "" | "shell" | "run" | "mcp" | "doctor" | "bench") && on_box.is_none() {
+        if let Err(e) = fleet::check_sizes(o.cpus, o.mem, o.disk_mb) {
+            eprintln!("nakedbox: {e}");
+            std::process::exit(2);
+        }
+    }
+    // a command that holds a running box must tidy it away on its way out, whatever happens
+    if matches!(cmd.as_str(), "" | "shell" | "run" | "mcp" | "bench" | "doctor" | "panel" | "ui" | "sh" | "attach" | "console") {
+        drop(std::panic::take_hook());
+    }
+    let code = match cmd.as_str() {
+        "" | "shell" => match vm::interactive(&o) {
             Ok(c) => c,
             Err(e) => {
                 eprintln!("nakedbox: {e}");
                 1
             }
         },
-        Some("run") => {
-            let cmd = pos[1..].join(" ");
-            if cmd.trim().is_empty() {
-                eprintln!("usage: nakedbox run '<command>'");
+        "run" => {
+            let c = rest.join(" ");
+            if c.trim().is_empty() {
+                eprintln!("usage: nakedbox run '<command>'   or   nakedbox run --box NAME '<command>'");
                 2
+            } else if let Some(b) = &on_box {
+                fleet::cmd_run_in(b, &c, timeout, o.root)
             } else {
-                run_once(&o, &cmd, timeout, show_time)
+                run_once(&o, &c, timeout, show_time)
             }
         }
-        Some("mcp") => mcp::serve(o),
-        Some("replay") => flight::replay(pos.get(1).map(|s| s.as_str())),
-        Some("flights") => flight::list(),
-        Some("doctor") => doctor(&o),
-        Some(other) => {
+        "mcp" => mcp::serve(o, on_box),
+        "new" | "create" => {
+            if rest.len() > 1 {
+                eprintln!("nakedbox: give one name (with --count N for several boxes)");
+                2
+            } else {
+                fleet::cmd_new(&o, &fleet::NewArgs { name: rest.first().cloned(), count, start: !no_start })
+            }
+        }
+        "ls" | "list" | "ps" => fleet::ls(as_json),
+        "start" | "up" => fleet::cmd_start(&rest, all),
+        "stop" | "down" => fleet::cmd_stop(&rest, all),
+        "restart" => fleet::cmd_restart(&rest, all),
+        "rm" | "delete" | "remove" => fleet::cmd_rm(&rest, all),
+        "pause" => fleet::cmd_pause(&rest, all, true),
+        "resume" | "unpause" => fleet::cmd_pause(&rest, all, false),
+        "set" | "resize" => fleet::cmd_set(&rest, &o),
+        "sh" | "attach" | "console" => match rest.first() {
+            Some(n) => fleet::attach(n),
+            None => {
+                eprintln!("usage: nakedbox sh NAME");
+                2
+            }
+        },
+        "expose" | "port" => fleet::cmd_expose(&rest),
+        "panel" | "ui" => panel::serve(port, open),
+        "bench" => bench::run(&o, max, as_json),
+        "replay" => flight::replay(rest.first().map(|s| s.as_str())),
+        "flights" => flight::list(),
+        "doctor" => doctor(&o),
+        other => {
             eprintln!("nakedbox: unknown command {other}. Try nakedbox --help");
             2
         }

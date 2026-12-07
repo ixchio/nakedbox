@@ -79,9 +79,9 @@ footer a{color:inherit}
  <div class="wrap">
   <div class="status">
    <span class="readout"><span class="dot" id="dot"></span><span id="state">Loading the box…</span></span>
-   <span id="sub">kernel 1.4 MB · disk 2.3 MB · nothing to install</span>
+   <span id="sub">kernel 2.0 MB · disk 2.3 MB · nothing to install</span>
   </div>
-  <h1>nakedbox: a whole computer for your AI agent, in one 5 MB file</h1>
+  <h1>nakedbox: a whole computer for your AI agent, in one 6 MB file</h1>
   <p class="lede">A real Linux machine with a shell, 270 tools and a shielded browser. Every step the agent takes is recorded and can be undone. <b>This one is booting inside your browser tab right now.</b></p>
   <div class="deck">
    <div class="screen">
@@ -105,8 +105,8 @@ footer a{color:inherit}
    </div>
   </div>
   <div class="facts">
-   <div><b id="fboot">…</b><span>to boot in this tab (about 1 s on a laptop with QEMU)</span></div>
-   <div><b>5.8 MB</b><span>the whole OS unpacked: Linux 6.8, BusyBox, nakedeye, the agent brain (3.7 MB to download)</span></div>
+   <div><b id="fboot">…</b><span>to boot in this tab (0.12 s on a laptop with QEMU and hardware speedup)</span></div>
+   <div><b>6.4 MB</b><span>the whole OS unpacked: Linux 6.8, BusyBox, nakedeye, the agent brain (4.3 MB to download)</span></div>
    <div><b>22</b><span>tools for Claude, Cursor, Codex over MCP</span></div>
    <div><b>every step</b><span>recorded, diffed and undoable</span></div>
   </div>
@@ -122,6 +122,10 @@ footer a{color:inherit}
    <pre class="code"><button class="cp" data-c="nakedbox run 'uname -a; ls /'">Copy</button>nakedbox run 'uname -a; ls /'</pre>
    <pre class="code"><button class="cp" data-c="claude mcp add nakedbox -- nakedbox mcp">Copy</button>claude mcp add nakedbox -- nakedbox mcp</pre>
    <pre class="code"><button class="cp" data-c="nakedbox replay">Copy</button>nakedbox replay          # what did my agent do?</pre>
+   <p class="note">Want more than one? Pick the size of each box, make as many as you like, and watch them all on one screen.</p>
+   <pre class="code"><button class="cp" data-c="nakedbox new agent --count 4 --cpus 1 --mem 256M --disk 2G">Copy</button>nakedbox new agent --count 4 --cpus 1 --mem 256M --disk 2G</pre>
+   <pre class="code"><button class="cp" data-c="nakedbox panel">Copy</button>nakedbox panel           # every box on one screen</pre>
+   <pre class="code"><button class="cp" data-c="nakedbox bench">Copy</button>nakedbox bench           # how many fit on this computer?</pre>
   </div>
   <div>
    <h2>Why your computer stays safe</h2>
@@ -164,7 +168,7 @@ footer a{color:inherit}
 {
 const $ = id => document.getElementById(id);
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
-const SIZES = {'nb-kernel.wasm': 1389056, 'nb-disk.wasm': 2321388};
+const SIZES = {'nb-kernel.wasm': 1954304, 'nb-disk.wasm': 2324232};
 let got = 0, t0 = performance.now(), booted = null, tick;
 const state = (t, on) => { $('state').textContent = t; $('dot').classList.toggle('on', !!on); };
 tick = setInterval(() => { if (!booted) $('clock').textContent = ((performance.now() - t0) / 1000).toFixed(1) + ' s'; }, 100);
@@ -335,7 +339,7 @@ for (const b of document.querySelectorAll('.cp')) b.onclick = async () => {
       wasm_path: 'v86.wasm', memory_size: 256 * 1024 * 1024, vga_memory_size: 2 * 1024 * 1024,
       bios: {url: 'seabios.wasm'}, vga_bios: {url: 'vgabios.wasm'},
       bzimage: {buffer: kernel.buffer}, initrd: {buffer: disk.buffer},
-      cmdline: 'console=ttyS0 quiet loglevel=3 tsc=reliable nb.mode=tab',
+      cmdline: 'console=ttyS0 quiet loglevel=3 tsc=reliable nolapic noapic nb.mode=tab',
       serial_console: {type: 'xtermjs', container: $('term'), xterm_lib: NbTerm},
       autostart: true, disable_keyboard: true, disable_mouse: true, disable_speaker: true, uart1: true,
     });

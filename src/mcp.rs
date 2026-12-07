@@ -1,10 +1,13 @@
 //! MCP server: gives an AI agent its own tiny computer.
 
+use crate::fleet::{self, Lock, Shared};
 use crate::flight::{self, Flight};
 use crate::vm::{BoxVm, Opts};
 use serde_json::{json, Value};
 use std::io::{self, BufRead, Write};
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 const INSTRUCTIONS: &str = "nakedbox is your own tiny Linux computer (busybox shell and tools, a shielded web browser), separate from the user's machine. \
@@ -61,12 +64,23 @@ fn tools() -> Value {
     ])
 }
 
+/// Which box the agent works in.
+enum Target {
+    /// its own box, started on first use (the nakedbox panel sees and steers it too)
+    Own,
+    /// a named box the user made: nakedbox mcp --box NAME
+    Named(String),
+}
+
 struct Sess {
     o: Opts,
-    vm: Option<BoxVm>,
-    flight: Option<Flight>,
+    target: Target,
+    sh: Option<Arc<Shared>>,
+    _lock: Option<Lock>,
     client: String,
     boots: u32,
+    /// network requests a named box reported during the current tool call
+    net: Vec<Value>,
 }
 
 fn s<'a>(a: &'a Value, k: &str) -> Option<&'a str> {
@@ -98,7 +112,7 @@ fn fmt_changes(c: &Value) -> String {
     )
 }
 
-fn short_changes(c: &Value) -> String {
+pub fn short_changes(c: &Value) -> String {
     let k = &c["counts"];
     let (a, m, d) = (k["added"].as_u64().unwrap_or(0), k["modified"].as_u64().unwrap_or(0), k["deleted"].as_u64().unwrap_or(0));
     if a + m + d == 0 {
@@ -142,31 +156,119 @@ fn safe_host_path(share: &Path, p: &str) -> Result<PathBuf, String> {
 
 impl Sess {
     fn ensure(&mut self) -> Result<Option<String>, String> {
-        if let Some(vm) = self.vm.as_mut() {
-            if vm.alive() {
-                return Ok(None);
+        if let Target::Named(name) = &self.target {
+            let name = name.clone();
+            if let Some(st) = fleet::stats(&name) {
+                if matches!(st["state"].as_str(), Some("running" | "paused")) {
+                    return Ok(None);
+                }
             }
+            if !fleet::is_registered(&name) {
+                return Err(format!("there is no box called {name}. The user can make it with: nakedbox new {name}"));
+            }
+            return match fleet::start(&[name.clone()]).into_iter().next() {
+                Some((_, Ok(_), _)) => Ok(Some(format!("(Box {name} was stopped, so it was started again. Files in /work were kept on its disk.)"))),
+                Some((_, Err(e), _)) => Err(format!("box {name} could not start: {e}")),
+                None => Err(format!("box {name} could not start")),
+            };
         }
-        let was = self.vm.take().is_some();
-        let vm = BoxVm::boot(&self.o)?;
+        if self.sh.is_none() {
+            let (name, lock) = fleet::claim_agent_name(&fleet::agent_base(&self.client))?;
+            let spec = json!({"cpus": self.o.cpus, "mem_mb": self.o.mem, "disk_mb": self.o.disk_mb, "net": self.o.net, "root": self.o.root, "allow": self.o.allow});
+            let disk = (self.o.disk_mb > 0).then(|| fleet::box_rundir(&name).join("disk.img"));
+            let sh = Shared::new(&name, "agent", spec, disk);
+            *sh.client.lock().unwrap() = self.client.clone();
+            fleet::serve_ctl(sh.clone())?;
+            fleet::start_sampler(sh.clone());
+            *sh.flight.lock().unwrap() = Some(Flight::new(json!({"client": self.client, "box": name, "version": env!("CARGO_PKG_VERSION"), "network": self.o.net, "allow": self.o.allow,
+                "cpus": self.o.cpus, "mem_mb": self.o.mem, "disk_mb": self.o.disk_mb})));
+            self.sh = Some(sh);
+            self._lock = Some(lock);
+        }
+        let sh = self.sh.clone().unwrap();
+        if sh.vm().is_ok() {
+            return Ok(None);
+        }
+        let removed = sh.removed.swap(false, Ordering::SeqCst);
+        let was = sh.vm.lock().unwrap().take();
+        if let Some(old) = &was {
+            old.stop();
+        }
+        sh.stop.store(false, Ordering::SeqCst);
+        sh.set_state("starting");
+        let mut o = self.o.clone();
+        o.name = Some(sh.name.clone());
+        let vm = match BoxVm::boot(&o) {
+            Ok(v) => v,
+            Err(e) => {
+                sh.set_state("failed");
+                *sh.error.lock().unwrap() = e.clone();
+                return Err(e);
+            }
+        };
         self.boots += 1;
-        if self.flight.is_none() {
-            self.flight = Some(Flight::new(json!({"client": self.client, "version": env!("CARGO_PKG_VERSION"), "network": self.o.net, "allow": self.o.allow})));
-        }
-        let f = self.flight.as_mut().unwrap();
-        f.reset_net();
-        f.record(json!({"tool":"boot","what": format!("box #{} ({}, {} MB)", self.boots, vm.accel, self.o.mem),"ms": vm.boot_ms,"ok": true,
+        sh.net.lock().unwrap().reset();
+        sh.record(json!({"tool":"boot","what": format!("box {} #{} ({}, {} CPU, {} MB)", sh.name, self.boots, vm.accel, self.o.cpus, self.o.mem),"ms": vm.boot_ms,"ok": true,
             "result": format!("ready in {} ms, network {}", vm.boot_ms, if self.o.net {"on (through the nakedbox door)"} else {"off"})}));
-        self.vm = Some(vm);
-        Ok(if was { Some("(The box had stopped, so this is a fresh box: files from before are gone.)".into()) } else { None })
+        *sh.vm.lock().unwrap() = Some(Arc::new(vm));
+        sh.set_state("running");
+        *sh.error.lock().unwrap() = String::new();
+        Ok(if removed {
+            Some("(The user removed your box from the nakedbox panel, so this is a fresh, empty box: files from before are gone.)".into())
+        } else if was.is_some() || removed {
+            Some("(The box had stopped, so this is a fresh box: files from before are gone.)".into())
+        } else {
+            None
+        })
     }
 
-    fn vm(&self) -> &BoxVm {
-        self.vm.as_ref().unwrap()
+    /// One request to the brain inside the box.
+    fn g(&mut self, req: Value, timeout: Duration) -> Result<Value, String> {
+        match &self.target {
+            Target::Named(name) => {
+                let v = fleet::ctl(name, &json!({"op":"guest","req":req,"timeout":timeout.as_secs_f64(),"record":false,"tool":"mcp"}), timeout + Duration::from_secs(15))?;
+                if let Some(n) = v["net"].as_array() {
+                    self.net.extend(n.iter().cloned());
+                }
+                Ok(v["result"].clone())
+            }
+            Target::Own => self.sh.as_ref().ok_or("no box yet")?.vm()?.call(req, timeout),
+        }
+    }
+
+    fn monitor(&self, cmd: &str) -> Result<String, String> {
+        match &self.target {
+            Target::Named(name) => Ok(fleet::ctl(name, &json!({"op":"monitor","cmd":cmd}), Duration::from_secs(10))?["out"].as_str().unwrap_or("").to_string()),
+            Target::Own => self.sh.as_ref().ok_or("no box yet")?.vm()?.monitor(cmd),
+        }
+    }
+
+    /// (boot ms, speedup, flight recording) of the current box
+    fn boot_info(&self) -> (u64, String, Option<PathBuf>) {
+        match &self.target {
+            Target::Named(name) => {
+                let st = fleet::stats(name).unwrap_or(json!({}));
+                (st["boot_ms"].as_u64().unwrap_or(0), st["accel"].as_str().unwrap_or("").to_string(), st["flight"].as_str().map(PathBuf::from))
+            }
+            Target::Own => {
+                let sh = self.sh.as_ref();
+                let vm = sh.and_then(|s| s.vm().ok());
+                let fl = sh.and_then(|s| s.flight.lock().unwrap().as_ref().map(|f| f.path.clone()));
+                (vm.as_ref().map(|v| v.boot_ms).unwrap_or(0), vm.as_ref().map(|v| v.accel.to_string()).unwrap_or_default(), fl)
+            }
+        }
+    }
+
+    fn box_name(&self) -> String {
+        match &self.target {
+            Target::Named(n) => n.clone(),
+            Target::Own => self.sh.as_ref().map(|s| s.name.clone()).unwrap_or_default(),
+        }
     }
 
     fn call(&mut self, name: &str, a: &Value) -> (String, bool) {
         let t0 = Instant::now();
+        self.net.clear();
         let note = match self.ensure() {
             Ok(n) => n,
             Err(e) => return (format!("nakedbox could not start a box: {e}"), true),
@@ -178,13 +280,14 @@ impl Sess {
         if let Some(n) = note {
             text = format!("{n}\n{text}");
         }
-        let rundir = self.vm.as_ref().map(|v| v.rundir.clone());
-        let mut net = vec![];
-        if let (Some(rd), Some(f)) = (rundir, self.flight.as_mut()) {
-            // give the door a moment to log connections that just closed
-            std::thread::sleep(Duration::from_millis(15));
-            net = f.take_net(&rd);
-        }
+        let net = match &self.target {
+            Target::Own => {
+                // give the door a moment to log connections that just closed
+                std::thread::sleep(Duration::from_millis(15));
+                self.sh.as_ref().map(|s| s.take_net()).unwrap_or_default()
+            }
+            Target::Named(_) => std::mem::take(&mut self.net),
+        };
         if !net.is_empty() {
             let blocked: Vec<&Value> = net.iter().filter(|v| v["allowed"] != json!(true)).collect();
             if !blocked.is_empty() {
@@ -195,9 +298,17 @@ impl Sess {
             }
         }
         let first_line = text.lines().find(|l| !l.trim().is_empty()).unwrap_or("").to_string();
-        if let Some(f) = self.flight.as_mut() {
-            f.record(json!({"tool": name, "what": what, "ok": !is_err, "ms": t0.elapsed().as_millis() as u64,
-                "result": first_line, "files": files, "net": net}));
+        let entry = json!({"tool": name, "what": what, "ok": !is_err, "ms": t0.elapsed().as_millis() as u64,
+            "result": first_line, "files": files, "net": net, "who": self.client});
+        match &self.target {
+            Target::Own => {
+                if let Some(sh) = &self.sh {
+                    sh.record(entry);
+                }
+            }
+            Target::Named(n) => {
+                let _ = fleet::ctl(n, &json!({"op":"note","entry":entry}), Duration::from_secs(5));
+            }
         }
         (text, is_err)
     }
@@ -205,7 +316,7 @@ impl Sess {
     fn dispatch(&mut self, name: &str, a: &Value) -> Result<(String, String, String), String> {
         let what = describe(name, a);
         if let Some(tool) = name.strip_prefix("web_") {
-            let v = self.vm().call(json!({"op":"web","tool":tool,"args":a}), Duration::from_secs(120))?;
+            let v = self.g(json!({"op":"web","tool":tool,"args":a}), Duration::from_secs(120))?;
             let t = v["text"].as_str().unwrap_or("").to_string();
             if v["is_error"] == json!(true) {
                 return Err(t);
@@ -223,12 +334,16 @@ impl Sess {
                     }
                 }
                 if a.get("root") == Some(&json!(true)) {
-                    if !self.o.root {
+                    let root_ok = match &self.target {
+                        Target::Named(n) => fleet::stats(n).map(|st| st["root"] == json!(true)).unwrap_or(false),
+                        Target::Own => self.o.root,
+                    };
+                    if !root_ok {
                         return Err("root is off for this box. The user can allow it by starting nakedbox with --root.".into());
                     }
                     req["root"] = json!(true);
                 }
-                let v = self.vm().call(req, Duration::from_secs_f64(timeout + 30.0))?;
+                let v = self.g(req, Duration::from_secs_f64(timeout + 30.0))?;
                 let mut t = String::new();
                 let code = v["code"].as_i64();
                 let head = if v["timed_out"] == json!(true) {
@@ -266,7 +381,7 @@ impl Sess {
             }
             "read_file" => {
                 let path = s(a, "path").ok_or("path is required")?;
-                let v = self.vm().call(json!({"op":"read","path":path}), Duration::from_secs(60))?;
+                let v = self.g(json!({"op":"read","path":path}), Duration::from_secs(60))?;
                 if v["dir"] == json!(true) {
                     let mut t = format!("{} (folder)\n", v["path"].as_str().unwrap_or(path));
                     for l in v["entries"].as_str().unwrap_or("").lines() {
@@ -289,17 +404,17 @@ impl Sess {
             "write_file" => {
                 let path = s(a, "path").ok_or("path is required")?;
                 let content = s(a, "content").unwrap_or("");
-                let v = self.vm().call(json!({"op":"write","path":path,"content":content}), Duration::from_secs(60))?;
+                let v = self.g(json!({"op":"write","path":path,"content":content}), Duration::from_secs(60))?;
                 let files = short_changes(&v["changes"]);
                 Ok((format!("wrote {} bytes to {} · step {}", v["bytes"], v["path"].as_str().unwrap_or(path), v["step"]), what, files))
             }
             "checkpoint" => {
-                let v = self.vm().call(json!({"op":"checkpoint","name":s(a,"name").unwrap_or("")}), Duration::from_secs(60))?;
+                let v = self.g(json!({"op":"checkpoint","name":s(a,"name").unwrap_or("")}), Duration::from_secs(60))?;
                 Ok((format!("checkpoint {} saved ({} files) in {} ms. Come back with rewind.", v["name"].as_str().unwrap_or(""), v["files"], v["ms"]), what, String::new()))
             }
             "rewind" | "undo" => {
                 let req = if name == "rewind" { json!({"op":"rewind","to":s(a,"to").unwrap_or("")}) } else { json!({"op":"undo","steps":a.get("steps").and_then(|v| v.as_u64()).unwrap_or(1)}) };
-                let v = self.vm().call(req, Duration::from_secs(120))?;
+                let v = self.g(req, Duration::from_secs(120))?;
                 let mut t = format!("rewound to {} in {} ms", v["rewound_to"].as_str().unwrap_or("?"), v["ms"]);
                 let k = v["stopped_processes"].as_u64().unwrap_or(0);
                 if k > 0 {
@@ -328,7 +443,7 @@ impl Sess {
                 if let Some(d) = a.get("diff") {
                     req["diff"] = d.clone();
                 }
-                let v = self.vm().call(req, Duration::from_secs(60))?;
+                let v = self.g(req, Duration::from_secs(60))?;
                 let c = fmt_changes(&v["changes"]);
                 let mut t = format!("since {}: ", v["since"].as_str().unwrap_or("?"));
                 if c.is_empty() {
@@ -346,7 +461,7 @@ impl Sess {
             }
             "timeline" => {
                 let last = a.get("last").and_then(|v| v.as_u64()).unwrap_or(50);
-                let v = self.vm().call(json!({"op":"timeline","last":last}), Duration::from_secs(30))?;
+                let v = self.g(json!({"op":"timeline","last":last}), Duration::from_secs(30))?;
                 let mut t = String::new();
                 for e in v["timeline"].as_array().cloned().unwrap_or_default() {
                     let op = e["op"].as_str().unwrap_or("?");
@@ -363,15 +478,15 @@ impl Sess {
                     t.push_str(line.trim_end());
                     t.push('\n');
                 }
-                if let Some(f) = &self.flight {
-                    t.push_str(&format!("\nFull recording (with web requests) is on the user's computer: {}", f.path.display()));
+                if let Some(f) = self.boot_info().2 {
+                    t.push_str(&format!("\nFull recording (with web requests) is on the user's computer: {}", f.display()));
                 }
                 Ok((t, what, String::new()))
             }
             "expose" => {
-                let port = a.get("port").and_then(|v| v.as_u64()).ok_or("port is required")? as u16;
+                let port = a.get("port").and_then(|v| v.as_u64()).filter(|p| (1..=65535).contains(p)).ok_or("port must be a number from 1 to 65535")? as u16;
                 let hp = std::net::TcpListener::bind("127.0.0.1:0").and_then(|l| l.local_addr()).map(|a| a.port()).map_err(|e| e.to_string())?;
-                let out = self.vm().monitor(&format!("hostfwd_add n0 tcp:127.0.0.1:{hp}-10.0.2.15:{port}"))?;
+                let out = self.monitor(&format!("hostfwd_add n0 tcp:127.0.0.1:{hp}-10.0.2.15:{port}"))?;
                 if !out.is_empty() {
                     return Err(format!("could not open the port: {out}"));
                 }
@@ -390,7 +505,7 @@ impl Sess {
                 let data = std::fs::read(&hp).map_err(|e| e.to_string())?;
                 let name = hp.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or("file".into());
                 let to = s(a, "to").map(String::from).unwrap_or(format!("/work/{name}"));
-                let v = self.vm().call(json!({"op":"write","path":to,"content":crate::b64(&data),"encoding":"base64"}), Duration::from_secs(300))?;
+                let v = self.g(json!({"op":"write","path":to,"content":crate::b64(&data),"encoding":"base64"}), Duration::from_secs(300))?;
                 let files = short_changes(&v["changes"]);
                 Ok((format!("copied {} ({} bytes) into the box at {}", hp.display(), data.len(), v["path"].as_str().unwrap_or(&to)), what, files))
             }
@@ -401,7 +516,7 @@ impl Sess {
                 if hp.exists() && a.get("overwrite") != Some(&json!(true)) {
                     return Err(format!("{to} already exists in the project folder; pass overwrite: true to replace it"));
                 }
-                let v = self.vm().call(json!({"op":"read","path":from,"encoding":"base64","max_bytes": 32u64 << 20}), Duration::from_secs(300))?;
+                let v = self.g(json!({"op":"read","path":from,"encoding":"base64","max_bytes": 32u64 << 20}), Duration::from_secs(300))?;
                 if v["dir"] == json!(true) {
                     return Err(format!("{from} is a folder; copy files one at a time, or tar it first with run"));
                 }
@@ -416,19 +531,32 @@ impl Sess {
                 Ok((format!("copied {} bytes from the box ({}) to {}", data.len(), v["path"].as_str().unwrap_or(from), hp.display()), what, String::new()))
             }
             "box_info" => {
-                let v = self.vm().call(json!({"op":"info"}), Duration::from_secs(30))?;
-                let vm = self.vm();
+                let v = self.g(json!({"op":"info"}), Duration::from_secs(30))?;
+                let (boot_ms, accel, fl) = self.boot_info();
                 let mut t = String::new();
-                t.push_str(&format!("nakedbox {} · Linux {} · {}\n", v["nakedbox"].as_str().unwrap_or(""), v["kernel"].as_str().unwrap_or(""), v["arch"].as_str().unwrap_or("")));
-                t.push_str(&format!("booted in {} ms ({}), up {:.1} s\n", vm.boot_ms, if vm.accel == "emulated" { "emulated CPU" } else { vm.accel }, v["uptime_ms"].as_f64().unwrap_or(0.0) / 1000.0));
-                t.push_str(&format!("memory: {} MB free of {} MB · disk: {} MB free of {} MB (in memory)\n", v["memory_mb"]["available"], v["memory_mb"]["total"], v["disk_mb"]["free"], v["disk_mb"]["total"]));
+                t.push_str(&format!("box {} · nakedbox {} · Linux {} · {}\n", self.box_name(), v["nakedbox"].as_str().unwrap_or(""), v["kernel"].as_str().unwrap_or(""), v["arch"].as_str().unwrap_or("")));
+                t.push_str(&format!("booted in {} ms ({}), up {:.1} s\n", boot_ms, if accel == "emulated" { "emulated CPU" } else { accel.as_str() }, v["uptime_ms"].as_f64().unwrap_or(0.0) / 1000.0));
+                t.push_str(&format!("CPUs: {} · memory: {} MB free of {} MB\n", v["cpus"], v["memory_mb"]["available"], v["memory_mb"]["total"]));
+                t.push_str(&format!(
+                    "disk: {} MB free of {} MB ({})\n",
+                    v["disk_mb"]["free"],
+                    v["disk_mb"]["total"],
+                    v["disk_mb"]["note"].as_str().unwrap_or("in memory")
+                ));
                 t.push_str(&format!("you: {}\n", v["you_are"].as_str().unwrap_or("")));
+                let (net_on, allow) = match &self.target {
+                    Target::Named(n) => {
+                        let st = fleet::stats(n).unwrap_or(json!({}));
+                        (st["net"].as_bool().unwrap_or(true), st["allow"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect::<Vec<_>>()).unwrap_or_default())
+                    }
+                    Target::Own => (self.o.net, self.o.allow.clone()),
+                };
                 t.push_str(&format!(
                     "network: {}\n",
-                    if self.o.net {
+                    if net_on {
                         let mut n = String::from("internet only, through the nakedbox door (the user's computer and local network are blocked; every request is logged)");
-                        if !self.o.allow.is_empty() {
-                            n.push_str(&format!("; also allowed: {}", self.o.allow.join(", ")));
+                        if !allow.is_empty() {
+                            n.push_str(&format!("; also allowed: {}", allow.join(", ")));
                         }
                         n
                     } else {
@@ -437,17 +565,23 @@ impl Sess {
                 ));
                 t.push_str(&format!("steps: {} · checkpoints: {}\n", v["steps"], v["checkpoints"]));
                 t.push_str(&format!("project folder for copy_in/copy_out: {}\n", self.o.share.display()));
-                if let Some(f) = &self.flight {
-                    t.push_str(&format!("flight recording: {}\n", f.path.display()));
+                if let Some(f) = fl {
+                    t.push_str(&format!("flight recording: {}\n", f.display()));
                 }
                 Ok((t, what, String::new()))
             }
             "reset" => {
-                if let Some(mut vm) = self.vm.take() {
-                    vm.stop();
+                if let Target::Named(n) = &self.target {
+                    return Err(format!("{n} is the user's own box, so it cannot be thrown away from here. Use rewind (to 'boot' for how it was when it started) or undo."));
+                }
+                if let Some(sh) = &self.sh {
+                    let old = sh.vm.lock().unwrap().take();
+                    if let Some(vm) = old {
+                        vm.stop();
+                    }
                 }
                 self.ensure()?;
-                Ok((format!("fresh box ready in {} ms", self.vm().boot_ms), what, String::new()))
+                Ok((format!("fresh box ready in {} ms", self.boot_info().0), what, String::new()))
             }
             _ => Err(format!("unknown tool {name}")),
         }
@@ -477,8 +611,12 @@ fn describe(name: &str, a: &Value) -> String {
     }
 }
 
-pub fn serve(o: Opts) -> i32 {
-    let mut sess = Sess { o, vm: None, flight: None, client: String::from("unknown"), boots: 0 };
+pub fn serve(o: Opts, named: Option<String>) -> i32 {
+    let target = match named {
+        Some(n) => Target::Named(n),
+        None => Target::Own,
+    };
+    let mut sess = Sess { o, target, sh: None, _lock: None, client: String::from("unknown"), boots: 0, net: vec![] };
     let stdin = io::stdin();
     let mut out = io::stdout();
     for line in stdin.lock().lines() {
@@ -525,8 +663,13 @@ pub fn serve(o: Opts) -> i32 {
         let _ = writeln!(out, "{resp}");
         let _ = out.flush();
     }
-    if let Some(mut vm) = sess.vm.take() {
-        vm.stop();
+    if let Some(sh) = sess.sh.take() {
+        let vm = sh.vm.lock().unwrap().take();
+        if let Some(vm) = vm {
+            vm.stop();
+        }
+        sh.set_state("removed");
+        let _ = std::fs::remove_file(fleet::sock_path(&sh.name));
     }
     0
 }

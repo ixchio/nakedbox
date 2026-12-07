@@ -1,0 +1,585 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>nakedbox panel</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Crect x='2' y='2' width='12' height='12' rx='3' fill='none' stroke='%233ddc84' stroke-width='2'/%3E%3C/svg%3E">
+<style>
+:root{
+  --bg:#0c0e11;--panel:#14171c;--panel2:#1a1e24;--line:#252a32;--line2:#313742;
+  --text:#e7e9ec;--muted:#8b929d;--faint:#5d646f;
+  --green:#3ddc84;--amber:#f2b544;--red:#ff6161;--blue:#71a7ff;--violet:#b18cff;
+  --mono:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;
+  --sans:ui-sans-serif,system-ui,-apple-system,"Segoe UI",Roboto,Ubuntu,sans-serif;
+}
+*{box-sizing:border-box}
+[hidden]{display:none!important}
+html,body{margin:0;background:var(--bg);color:var(--text);font:14px/1.45 var(--sans);-webkit-font-smoothing:antialiased}
+button,input,select{font:inherit;color:inherit}
+.wrap{max-width:1280px;margin:0 auto;padding:22px 22px 60px}
+header{display:flex;align-items:center;gap:14px;flex-wrap:wrap}
+.logo{display:flex;align-items:center;gap:10px;font-weight:700;font-size:19px;letter-spacing:-.2px}
+.logo i{width:20px;height:20px;border:2.5px solid var(--green);border-radius:6px;display:inline-block;box-shadow:0 0 18px rgba(61,220,132,.25)}
+.logo small{font-weight:500;color:var(--muted);font-size:13px;letter-spacing:0}
+.spacer{flex:1}
+.chips{display:flex;gap:8px;flex-wrap:wrap}
+.chip{border:1px solid var(--line);background:var(--panel);border-radius:999px;padding:4px 11px;color:var(--muted);font-size:12.5px;white-space:nowrap}
+.chip b{color:var(--text);font-weight:600}
+.chip.ok b{color:var(--green)}
+.chip.warn b{color:var(--amber)}
+.live{display:inline-flex;align-items:center;gap:6px;font-size:12.5px;color:var(--muted)}
+.live i{width:7px;height:7px;border-radius:50%;background:var(--green);box-shadow:0 0 0 3px rgba(61,220,132,.15)}
+.live.off i{background:var(--red);box-shadow:0 0 0 3px rgba(255,97,97,.15)}
+
+.overview{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:12px;margin:20px 0 14px}
+.stat{background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:14px 16px}
+.stat .k{color:var(--muted);font-size:12px;text-transform:uppercase;letter-spacing:.6px}
+.stat .v{font-size:24px;font-weight:650;margin-top:4px;font-variant-numeric:tabular-nums;letter-spacing:-.3px}
+.stat .v small{font-size:13px;color:var(--muted);font-weight:500;margin-left:4px}
+.stat .s{color:var(--muted);font-size:12.5px;margin-top:4px}
+.membar{height:8px;border-radius:5px;background:var(--panel2);overflow:hidden;display:flex;margin-top:10px}
+.membar span{display:block;height:100%}
+
+.make{background:linear-gradient(180deg,#161a20,#13161b);border:1px solid var(--line);border-radius:16px;padding:16px 18px;margin-bottom:18px}
+.make h2{margin:0 0 12px;font-size:15px;font-weight:650}
+.make h2 small{color:var(--muted);font-weight:500;font-size:12.5px;margin-left:6px}
+.row{display:flex;gap:18px;flex-wrap:wrap;align-items:flex-end}
+.row+.row{margin-top:14px}
+.field>label:not(.toggle){display:block;color:var(--muted);font-size:12px;margin-bottom:6px;text-transform:uppercase;letter-spacing:.5px}
+.seg{display:inline-flex;background:var(--panel2);border:1px solid var(--line);border-radius:10px;padding:3px}
+.seg button{border:0;background:none;padding:6px 11px;border-radius:7px;cursor:pointer;color:var(--muted);font-variant-numeric:tabular-nums;white-space:nowrap}
+.seg button:hover{color:var(--text)}
+.seg button.on{background:#2a303a;color:var(--text);box-shadow:inset 0 0 0 1px var(--line2)}
+.stepper{display:inline-flex;align-items:center;background:var(--panel2);border:1px solid var(--line);border-radius:10px;overflow:hidden}
+.stepper button{border:0;background:none;width:34px;height:34px;cursor:pointer;color:var(--muted);font-size:17px}
+.stepper button:hover{color:var(--text);background:#232831}
+.stepper input{width:54px;text-align:center;border:0;background:none;height:34px;font-variant-numeric:tabular-nums;outline:none}
+.text{background:var(--panel2);border:1px solid var(--line);border-radius:10px;height:36px;padding:0 11px;outline:none;width:150px}
+.text:focus,.stepper:focus-within{border-color:#3a4250}
+.toggle{display:inline-flex;align-items:center;gap:8px;cursor:pointer;height:36px;color:var(--text);user-select:none;font-size:13.5px}
+.toggle input{display:none}
+.toggle span:first-of-type{width:34px;height:20px;border-radius:999px;background:#2a303a;position:relative;transition:background .15s}
+.toggle span:first-of-type:after{content:"";position:absolute;top:3px;left:3px;width:14px;height:14px;border-radius:50%;background:#9aa1ab;transition:transform .15s,background .15s}
+.toggle input:checked+span{background:rgba(61,220,132,.3)}
+.toggle input:checked+span:after{transform:translateX(14px);background:var(--green)}
+.primary{background:var(--green);color:#06210f;border:0;border-radius:10px;height:36px;padding:0 16px;font-weight:650;cursor:pointer;white-space:nowrap}
+.primary:hover{filter:brightness(1.07)}
+.primary:disabled{opacity:.55;cursor:default}
+.hint{color:var(--faint);font-size:12.5px;margin-top:11px}
+.hint b{color:var(--muted);font-weight:600}
+
+.bar{display:flex;align-items:center;gap:10px;margin:6px 0 12px;flex-wrap:wrap}
+.bar h3{margin:0;font-size:15px;font-weight:650}
+.bar .count{color:var(--muted);font-size:13px}
+.ghost{background:none;border:1px solid var(--line);border-radius:9px;padding:5px 11px;cursor:pointer;color:var(--muted);font-size:13px;white-space:nowrap}
+.ghost:hover{color:var(--text);border-color:var(--line2);background:var(--panel)}
+.ghost:disabled{opacity:.45;cursor:default}
+.ghost.danger:hover{color:var(--red);border-color:rgba(255,97,97,.45)}
+
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(370px,1fr));gap:14px;align-items:start}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:16px;padding:14px 15px 12px;display:flex;flex-direction:column;gap:11px;transition:border-color .2s,opacity .2s;min-width:0}
+.card:hover{border-color:var(--line2)}
+.card.stopped{opacity:.78}
+.card.gone{opacity:.35;pointer-events:none}
+.top{display:flex;align-items:center;gap:9px;min-width:0}
+.dot{width:9px;height:9px;border-radius:50%;flex:none;background:var(--faint)}
+.running .dot{background:var(--green);box-shadow:0 0 0 3px rgba(61,220,132,.15);animation:pulse 2.4s ease-in-out infinite}
+.paused .dot{background:var(--amber);box-shadow:0 0 0 3px rgba(242,181,68,.15)}
+.starting .dot,.stopping .dot{background:var(--blue);animation:pulse 1s ease-in-out infinite}
+.failed .dot{background:var(--red)}
+@keyframes pulse{50%{opacity:.45}}
+.name{font-family:var(--mono);font-weight:600;font-size:14.5px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:0 1 auto;min-width:48px}
+.badge{font-size:11.5px;border-radius:6px;padding:1px 7px;border:1px solid var(--line2);color:var(--muted);white-space:nowrap;flex:none}
+.badge.agent{color:var(--violet);border-color:rgba(177,140,255,.35)}
+.state{margin-left:auto;font-size:12.5px;color:var(--muted);white-space:nowrap}
+.sizes{color:var(--muted);font-size:12.5px;margin-top:-5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.meters{display:grid;grid-template-columns:1fr 1fr 1fr;gap:10px}
+.m .k{display:flex;justify-content:space-between;font-size:11.5px;color:var(--muted);text-transform:uppercase;letter-spacing:.5px}
+.m .k b{color:var(--text);font-weight:600;text-transform:none;letter-spacing:0;font-variant-numeric:tabular-nums}
+.m svg{display:block;width:100%;height:30px;margin-top:5px}
+.track{height:6px;background:var(--panel2);border-radius:4px;margin:17px 0 12px;overflow:hidden}
+.track span{display:block;height:100%;border-radius:4px;background:var(--blue);transition:width .5s}
+.track.mem span{background:var(--violet)}
+.m .sub{font-size:11.5px;color:var(--faint);margin-top:4px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.m{min-width:0}
+.activity{font-size:12.5px;color:var(--muted);background:var(--panel2);border-radius:9px;padding:7px 10px;display:flex;gap:8px;min-width:0}
+.activity .what{font-family:var(--mono);color:var(--text);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0}
+.activity .when{margin-left:auto;white-space:nowrap;color:var(--faint)}
+.actions{display:flex;gap:6px;flex-wrap:wrap;align-items:center}
+.actions .grow{flex:1}
+.menu{position:relative}
+.drop{position:absolute;z-index:5;top:calc(100% + 6px);left:0;min-width:230px;background:#1d2128;border:1px solid var(--line2);border-radius:11px;padding:5px;box-shadow:0 12px 30px rgba(0,0,0,.45)}
+.drop button{display:block;width:100%;text-align:left;border:0;background:none;padding:7px 10px;border-radius:7px;cursor:pointer;color:var(--text);font-size:13px}
+.drop button:hover{background:#2a303a}
+.drop .note{color:var(--faint);font-size:12px;padding:6px 10px}
+.confirm{display:flex;gap:8px;align-items:center;flex-wrap:wrap;background:rgba(255,97,97,.08);border:1px solid rgba(255,97,97,.3);border-radius:10px;padding:8px 10px;font-size:13px}
+.confirm .yes{background:var(--red);color:#2a0606;border:0;border-radius:8px;padding:5px 11px;font-weight:650;cursor:pointer}
+.drawer{border-top:1px solid var(--line);padding-top:10px;display:flex;flex-direction:column;gap:8px}
+.cmd{display:flex;gap:6px}
+.cmd input{flex:1;min-width:0;background:var(--panel2);border:1px solid var(--line);border-radius:9px;height:34px;padding:0 10px;font-family:var(--mono);font-size:13px;outline:none}
+.cmd input:focus{border-color:#3a4250}
+pre{margin:0;background:#0f1216;border:1px solid var(--line);border-radius:9px;padding:9px 10px;font:12.5px/1.45 var(--mono);white-space:pre-wrap;word-break:break-word;max-height:260px;overflow:auto;color:#cfd3d8}
+pre .err{color:#ff9b9b}
+pre .meta{color:var(--faint)}
+.log{max-height:240px;overflow:auto;font:12px/1.5 var(--mono);background:#0f1216;border:1px solid var(--line);border-radius:9px;padding:8px 10px}
+.log div{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.log .t{color:var(--faint)}
+.log .bad{color:var(--red)}
+.log .good{color:var(--green)}
+.log .who{color:var(--violet)}
+.empty{border:1px dashed var(--line2);border-radius:16px;padding:40px;text-align:center;color:var(--muted)}
+.empty code,.hint code,.foot code{font-family:var(--mono);background:var(--panel2);border:1px solid var(--line);border-radius:6px;padding:1px 6px;color:var(--text);font-size:12.5px}
+.toasts{position:fixed;right:18px;bottom:18px;display:flex;flex-direction:column;gap:8px;z-index:20;max-width:420px}
+.toast{background:#1f242b;border:1px solid var(--line2);border-left:3px solid var(--green);border-radius:10px;padding:10px 13px;box-shadow:0 10px 30px rgba(0,0,0,.4);font-size:13px;animation:in .18s ease-out}
+.toast.bad{border-left-color:var(--red)}
+@keyframes in{from{transform:translateY(8px);opacity:0}}
+.foot{margin-top:26px;color:var(--faint);font-size:12.5px;display:flex;gap:16px;flex-wrap:wrap}
+.lock{max-width:520px;margin:120px auto;text-align:center;color:var(--muted)}
+.lock h1{color:var(--text);font-size:20px}
+.busy{position:relative;color:transparent!important}
+.busy:after{content:"";position:absolute;inset:0;margin:auto;width:13px;height:13px;border:2px solid var(--muted);border-right-color:transparent;border-radius:50%;animation:spin .7s linear infinite}
+@keyframes spin{to{transform:rotate(360deg)}}
+@media (max-width:900px){.overview{grid-template-columns:1fr 1fr}.grid{grid-template-columns:1fr}}
+</style>
+</head>
+<body>
+<div class="wrap" id="app"></div>
+<div class="toasts" id="toasts"></div>
+<script>
+"use strict";
+const TOKEN = (() => {
+  const m = location.hash.match(/t=([0-9a-f]{16,})/);
+  if (m) { sessionStorage.setItem("nbt", m[1]); history.replaceState(null, "", location.pathname); }
+  return sessionStorage.getItem("nbt") || "";
+})();
+
+// ---------- tiny helpers
+function h(tag, props, ...kids) {
+  const e = document.createElement(tag);
+  for (const [k, v] of Object.entries(props || {})) {
+    if (v == null || v === false) continue;
+    if (k === "class") e.className = v;
+    else if (k.startsWith("on")) e.addEventListener(k.slice(2), v);
+    else if (k === "text") e.textContent = v;
+    else e.setAttribute(k, v === true ? "" : v);
+  }
+  for (const c of kids.flat()) if (c != null && c !== false) e.append(c.nodeType ? c : document.createTextNode(String(c)));
+  return e;
+}
+const svgNS = "http://www.w3.org/2000/svg";
+function mb(x) {
+  if (x == null || isNaN(x)) return "–";
+  if (x >= 1024) return (x / 1024).toFixed(x >= 10240 ? 0 : 1) + " GB";
+  if (x >= 10) return Math.round(x) + " MB";
+  return x.toFixed(1) + " MB";
+}
+function size(x) { return x >= 1024 && x % 1024 === 0 ? (x / 1024) + " GB" : mb(x); }
+function ago(t, now) {
+  if (!t) return "";
+  const d = Math.max(0, now - t);
+  if (d < 5) return "just now";
+  if (d < 60) return Math.floor(d) + "s ago";
+  if (d < 3600) return Math.floor(d / 60) + "m ago";
+  if (d < 86400) return Math.floor(d / 3600) + "h ago";
+  return Math.floor(d / 86400) + "d ago";
+}
+function up(s) {
+  if (s == null) return "";
+  if (s < 60) return Math.floor(s) + " s";
+  if (s < 3600) return Math.floor(s / 60) + " min";
+  if (s < 86400) return (s / 3600).toFixed(1) + " h";
+  return (s / 86400).toFixed(1) + " days";
+}
+function toast(msg, bad) {
+  const t = h("div", { class: "toast" + (bad ? " bad" : ""), text: msg });
+  document.getElementById("toasts").append(t);
+  setTimeout(() => t.remove(), bad ? 7000 : 3800);
+}
+async function api(method, path, body) {
+  const r = await fetch(path, {
+    method,
+    headers: { "X-Nakedbox-Token": TOKEN, "Content-Type": "application/json" },
+    body: body ? JSON.stringify(body) : undefined,
+  });
+  let j = {};
+  try { j = await r.json(); } catch (_) {}
+  if (!r.ok) throw new Error(j.error || "the panel did not answer (" + r.status + ")");
+  return j;
+}
+async function busy(btn, fn) {
+  if (btn) { btn.disabled = true; btn.classList.add("busy"); }
+  try { return await fn(); }
+  catch (e) { toast(e.message, true); }
+  finally { if (btn) { btn.disabled = false; btn.classList.remove("busy"); } }
+}
+
+// ---------- layout
+const app = document.getElementById("app");
+if (!TOKEN) {
+  app.append(h("div", { class: "lock" },
+    h("h1", { text: "Open the panel from its link" }),
+    h("p", {}, "Run ", h("code", { text: "nakedbox panel" }), " and open the link it prints. The link carries a key, so other web pages cannot reach your boxes.")));
+  throw new Error("no key");
+}
+
+const els = {};
+const make = { count: 1, cpus: 1, mem: 256, disk: 2048, net: true, name: "" };
+let state = null;
+let filter = "all";
+const hist = new Map();   // name -> cpu% samples
+const cards = new Map();  // name -> {el, parts}
+
+function seg(options, get, set) {
+  const box = h("div", { class: "seg" });
+  const draw = () => box.querySelectorAll("button").forEach((b, i) => b.classList.toggle("on", options[i][0] === get()));
+  options.forEach(([v, label]) => box.append(h("button", { text: label, onclick: () => { set(v); draw(); } })));
+  draw();
+  return box;
+}
+
+function buildPage() {
+  els.host = h("div", { class: "chips" });
+  els.live = h("span", { class: "live" }, h("i"), h("span", { text: "live" }));
+  app.append(h("header", {},
+    h("div", { class: "logo" }, h("i"), "nakedbox", h("small", { text: "your tiny computers" })),
+    h("div", { class: "spacer" }), els.host, els.live));
+
+  els.ov = {};
+  const stat = (k, key) => {
+    const v = h("div", { class: "v" }), s = h("div", { class: "s" });
+    els.ov[key] = { v, s };
+    return h("div", { class: "stat" }, h("div", { class: "k", text: k }), v, s);
+  };
+  const memStat = stat("Memory", "mem");
+  els.membar = h("div", { class: "membar" });
+  memStat.append(els.membar);
+  app.append(h("div", { class: "overview" }, stat("Boxes", "boxes"), memStat, stat("CPU", "cpu"), stat("Room left", "room")));
+
+  // make boxes
+  const countIn = h("input", { value: "1", inputmode: "numeric", "aria-label": "how many boxes" });
+  const go = h("button", { class: "primary", text: "Make 1 box" });
+  const label = () => { go.textContent = "Make " + make.count + (make.count === 1 ? " box" : " boxes"); };
+  const setCount = (n) => { make.count = Math.max(1, Math.min(200, n | 0 || 1)); countIn.value = make.count; label(); };
+  countIn.addEventListener("input", () => { const n = parseInt(countIn.value, 10); if (n > 0) { make.count = Math.min(200, n); label(); } });
+  countIn.addEventListener("blur", () => setCount(parseInt(countIn.value, 10)));
+  const nameIn = h("input", { class: "text", placeholder: "box", maxlength: "26", spellcheck: "false", "aria-label": "name" });
+  nameIn.addEventListener("input", () => { make.name = nameIn.value.trim().toLowerCase(); });
+  const net = h("input", { type: "checkbox", checked: true });
+  const netText = h("span", { text: "through the door" });
+  net.addEventListener("change", () => { make.net = net.checked; netText.textContent = net.checked ? "through the door" : "no network at all"; });
+  go.addEventListener("click", () => busy(go, async () => {
+    const r = await api("POST", "/api/new", { count: make.count, cpus: make.cpus, mem_mb: make.mem, disk_mb: make.disk, net: make.net, name: make.name || undefined });
+    toast("Starting " + r.names.length + (r.names.length === 1 ? " box: " : " boxes: ") + r.names.slice(0, 6).join(", ") + (r.names.length > 6 ? "…" : ""));
+    refresh();
+  }));
+  app.append(h("section", { class: "make" },
+    h("h2", {}, "Make boxes", h("small", { text: "each one is its own computer, sealed off from your files, your network and the other boxes" })),
+    h("div", { class: "row" },
+      h("div", { class: "field" }, h("label", { text: "How many" }),
+        h("div", { class: "stepper" }, h("button", { text: "−", onclick: () => setCount(make.count - 1) }), countIn, h("button", { text: "+", onclick: () => setCount(make.count + 1) }))),
+      h("div", { class: "field" }, h("label", { text: "CPUs" }), seg([[1, "1"], [2, "2"], [4, "4"], [8, "8"]], () => make.cpus, v => make.cpus = v)),
+      h("div", { class: "field" }, h("label", { text: "Memory" }), seg([[128, "128 MB"], [256, "256 MB"], [512, "512 MB"], [1024, "1 GB"], [2048, "2 GB"], [3072, "3 GB"]], () => make.mem, v => make.mem = v)),
+      h("div", { class: "field" }, h("label", { text: "Disk" }), seg([[0, "in memory"], [1024, "1 GB"], [2048, "2 GB"], [10240, "10 GB"], [51200, "50 GB"]], () => make.disk, v => make.disk = v))),
+    h("div", { class: "row" },
+      h("div", { class: "field" }, h("label", { text: "Name (optional)" }), nameIn),
+      h("div", { class: "field" }, h("label", { text: "Internet" }), h("label", { class: "toggle" }, net, h("span"), netText)),
+      h("div", { class: "spacer" }),
+      h("div", { class: "field" }, go)),
+    h("div", { class: "hint" }, "Memory and disk are upper limits: a box only takes what it really uses. A disk keeps the box's ", h("code", { text: "/work" }), " folder across restarts.")));
+
+  // list
+  els.count = h("span", { class: "count" });
+  const fl = seg([["all", "All"], ["running", "Running"], ["stopped", "Stopped"]], () => filter, v => { filter = v; render(); });
+  const bulk = (label, action, pick) => h("button", { class: "ghost", text: label, onclick: (ev) => busy(ev.currentTarget, async () => {
+    const names = (state ? state.boxes : []).filter(pick).map(b => b.name);
+    if (!names.length) { toast("Nothing to " + label.toLowerCase()); return; }
+    const rs = await Promise.allSettled(names.map(n => api("POST", "/api/box/" + n + "/" + action, {})));
+    const bad = rs.filter(r => r.status === "rejected");
+    toast(label + ": " + (names.length - bad.length) + " of " + names.length + " done", bad.length > 0);
+    refresh();
+  }) });
+  app.append(h("div", { class: "bar" }, h("h3", { text: "Boxes" }), els.count, h("div", { class: "spacer" }), fl,
+    bulk("Pause all", "pause", b => b.state === "running"),
+    bulk("Resume all", "resume", b => b.state === "paused"),
+    bulk("Stop all", "stop", b => (b.state === "running" || b.state === "paused") && b.kind === "box")));
+  els.grid = h("div", { class: "grid" });
+  els.empty = h("div", { class: "empty" }, "No boxes yet. Make some above, or run ", h("code", { text: "nakedbox new --count 3" }), ". Agents that use ", h("code", { text: "nakedbox mcp" }), " show up here on their own.");
+  app.append(els.grid, els.empty);
+  app.append(h("div", { class: "foot" },
+    h("span", {}, "Boxes keep running when you close this page."),
+    h("span", {}, "Shell in a box: ", h("code", { text: "nakedbox sh NAME" })),
+    h("span", {}, "Give a box to an agent: ", h("code", { text: "nakedbox mcp --box NAME" })),
+    els.version = h("span")));
+}
+
+// ---------- one card per box
+function meter(label, cls) {
+  const val = h("b"), sub = h("div", { class: "sub" });
+  const el = h("div", { class: "m" }, h("div", { class: "k" }, h("span", { text: label }), val));
+  let fill = null, line = null, area = null;
+  if (cls === "spark") {
+    const svg = document.createElementNS(svgNS, "svg");
+    svg.setAttribute("viewBox", "0 0 120 30"); svg.setAttribute("preserveAspectRatio", "none");
+    area = document.createElementNS(svgNS, "path"); area.setAttribute("fill", "rgba(113,167,255,.13)");
+    line = document.createElementNS(svgNS, "path"); line.setAttribute("fill", "none"); line.setAttribute("stroke", "#71a7ff"); line.setAttribute("stroke-width", "1.6"); line.setAttribute("vector-effect", "non-scaling-stroke");
+    const base = document.createElementNS(svgNS, "path"); base.setAttribute("d", "M0,29.5L120,29.5"); base.setAttribute("stroke", "#252a32"); base.setAttribute("stroke-width", "1"); base.setAttribute("vector-effect", "non-scaling-stroke");
+    svg.append(base, area, line); el.append(svg);
+  } else {
+    fill = h("span"); el.append(h("div", { class: "track " + cls }, fill));
+  }
+  el.append(sub);
+  return { el, val, sub, fill, line, area };
+}
+
+function makeCard(name) {
+  const p = {};
+  p.title = h("span", { class: "name", text: name, title: name });
+  p.badge = h("span", { class: "badge" });
+  p.state = h("span", { class: "state" });
+  p.sizes = h("div", { class: "sizes" });
+  p.cpu = meter("CPU", "spark"); p.mem = meter("Memory", "mem"); p.disk = meter("Disk", "disk");
+  p.what = h("span", { class: "what" }); p.when = h("span", { class: "when" });
+  p.activity = h("div", { class: "activity" }, p.what, p.when);
+  p.actions = h("div", { class: "actions" });
+  p.drawer = h("div", { class: "drawer", hidden: true });
+  const el = h("div", { class: "card" }, h("div", { class: "top" }, h("span", { class: "dot" }), p.title, p.badge, p.state), p.sizes,
+    h("div", { class: "meters" }, p.cpu.el, p.mem.el, p.disk.el), p.activity, p.actions, p.drawer);
+  return { el, p, sig: "", open: null };
+}
+
+function act(name, action, body, btn, msg) {
+  return busy(btn, async () => {
+    const r = await api("POST", "/api/box/" + name + "/" + action, body || {});
+    if (msg) toast(typeof msg === "function" ? msg(r) : msg);
+    refresh();
+    return r;
+  });
+}
+
+function changesText(c) {
+  if (!c || !c.counts) return "";
+  const k = c.counts, n = (k.added || 0) + (k.modified || 0) + (k.deleted || 0);
+  return n ? `${n} file${n === 1 ? "" : "s"} changed (+${k.added || 0} ~${k.modified || 0} -${k.deleted || 0})` : "no file changes";
+}
+
+function openDrawer(c, b, kind) {
+  c.open = c.open === kind ? null : kind;
+  const d = c.p.drawer;
+  d.replaceChildren();
+  d.hidden = !c.open;
+  if (!c.open) return;
+  if (kind === "run") {
+    const inp = h("input", { placeholder: "a command, e.g. uname -a; ls /work", spellcheck: "false" });
+    const out = h("pre", { hidden: true });
+    const run = h("button", { class: "ghost", text: "Run" });
+    const go = () => busy(run, async () => {
+      if (!inp.value.trim()) return;
+      const r = await api("POST", "/api/box/" + b.name + "/run", { cmd: inp.value });
+      out.hidden = false;
+      out.replaceChildren(
+        h("span", { class: "meta", text: (r.timed_out ? "stopped (timeout)" : "exit " + r.code) + " · " + r.ms + " ms · step " + r.step + (r.changes ? " · " + changesText(r.changes) : "") + "\n" }),
+        r.stdout || "", r.stderr ? h("span", { class: "err", text: r.stderr }) : "");
+      refresh();
+    });
+    inp.addEventListener("keydown", e => { if (e.key === "Enter") go(); });
+    run.addEventListener("click", go);
+    d.append(h("div", { class: "cmd" }, inp, run), out,
+      h("div", { class: "hint" }, "Runs as the agent user in /work, like an agent would. For a root shell: ", h("code", { text: "nakedbox sh " + b.name })));
+    setTimeout(() => inp.focus(), 0);
+  } else if (kind === "log") {
+    const box = h("div", { class: "log", text: "loading…" });
+    d.append(box);
+    api("GET", "/api/box/" + b.name + "/log").then(r => {
+      box.replaceChildren();
+      if (!r.entries.length) box.textContent = "nothing recorded yet";
+      for (const e of r.entries.slice().reverse()) {
+        const t = new Date((e.t || 0) * 1000).toLocaleTimeString();
+        box.append(h("div", { title: (e.result || "") + (e.files ? "\nfiles: " + e.files : "") },
+          h("span", { class: "t", text: t + " " }),
+          h("span", { class: e.ok === false ? "bad" : "good", text: e.ok === false ? "✗ " : "✓ " }),
+          (e.tool || "?") + " ", (e.what || "").slice(0, 140),
+          e.who ? h("span", { class: "who", text: "  · " + e.who }) : ""));
+      }
+      box.append(h("div", { class: "t", text: "full recording: " + r.path }));
+    }).catch(e => { box.textContent = e.message; });
+  }
+}
+
+function rewindMenu(c, b, btn) {
+  const wrap = btn.parentElement;
+  const old = wrap.querySelector(".drop");
+  if (old) { old.remove(); return; }
+  const drop = h("div", { class: "drop" }, h("div", { class: "note", text: "loading checkpoints…" }));
+  wrap.append(drop);
+  const close = (ev) => { if (!wrap.contains(ev.target)) { drop.remove(); document.removeEventListener("click", close, true); } };
+  setTimeout(() => document.addEventListener("click", close, true), 0);
+  api("GET", "/api/box/" + b.name + "/checkpoints").then(r => {
+    drop.replaceChildren(h("div", { class: "note", text: "Put every file back the way it was at:" }));
+    const pts = (r.checkpoints || []).slice().reverse();
+    for (const cp of pts) {
+      drop.append(h("button", {
+        text: cp.name === "boot" ? "boot (how it was when the box started)" : cp.name,
+        onclick: () => { drop.remove(); act(b.name, "rewind", { to: cp.name }, null, rr => "Rewound " + b.name + " to " + rr.rewound_to + ": " + changesText(rr.undone)); },
+      }));
+    }
+    if (!pts.length) drop.append(h("div", { class: "note", text: "no checkpoints yet" }));
+  }).catch(e => { drop.replaceChildren(h("div", { class: "note", text: e.message })); });
+}
+
+function actionsFor(c, b) {
+  const a = c.p.actions;
+  a.replaceChildren();
+  const btn = (label, fn, cls) => h("button", { class: "ghost" + (cls ? " " + cls : ""), text: label, onclick: (ev) => fn(ev.currentTarget) });
+  const live = b.state === "running" || b.state === "paused";
+  if (b.state === "running") a.append(btn("Pause", t => act(b.name, "pause", {}, t, "Paused " + b.name)));
+  if (b.state === "paused") a.append(btn("Resume", t => act(b.name, "resume", {}, t, "Resumed " + b.name)));
+  if (b.state === "running") {
+    a.append(btn("Checkpoint", t => act(b.name, "checkpoint", {}, t, r => "Saved checkpoint " + r.name + " (" + r.files + " files)")));
+    const rw = btn("Rewind ▾", t => rewindMenu(c, b, t));
+    a.append(h("span", { class: "menu" }, rw));
+    a.append(btn("Undo", t => act(b.name, "undo", { steps: 1 }, t, r => "Undid the last step: " + changesText(r.undone))));
+    a.append(btn("Run…", () => openDrawer(c, b, "run")));
+  }
+  if (live) a.append(btn("Log", () => openDrawer(c, b, "log")));
+  a.append(h("span", { class: "grow" }));
+  if (b.kind === "box" && live) a.append(btn("Stop", t => act(b.name, "stop", {}, t, "Stopped " + b.name + " (its disk is kept)")));
+  if (b.kind === "box" && (b.state === "stopped" || b.state === "failed")) a.append(btn("Start", t => act(b.name, "start", {}, t, r => b.name + " is running (ready in " + r.seconds.toFixed(1) + " s)")));
+  a.append(btn(b.kind === "agent" ? "Remove" : "Delete", () => {
+    a.replaceChildren(h("div", { class: "confirm" },
+      b.kind === "agent" ? "Remove " + b.name + "? The agent gets a fresh, empty box next time." : "Delete " + b.name + " and its disk? This cannot be undone.",
+      h("button", { class: "yes", text: b.kind === "agent" ? "Remove" : "Delete", onclick: (ev) => act(b.name, "remove", {}, ev.currentTarget, (b.kind === "agent" ? "Removed " : "Deleted ") + b.name) }),
+      h("button", { class: "ghost", text: "Keep", onclick: () => { c.sig = ""; render(); } })));
+  }, "danger"));
+}
+
+function updateCard(c, b, now) {
+  const p = c.p;
+  const running = b.state === "running" || b.state === "paused";
+  c.el.className = "card " + b.state;
+  p.badge.className = "badge" + (b.kind === "agent" ? " agent" : "");
+  p.badge.textContent = b.kind === "agent" ? "agent" : (b.net === false ? "offline" : "box");
+  p.badge.title = b.kind === "agent" ? "started by " + (b.client || "an agent") + " through nakedbox mcp" : "";
+  const st = { running: "running" + (b.up_s != null ? " · up " + up(b.up_s) : ""), paused: "paused", stopped: "stopped", starting: "starting…", stopping: "stopping…", failed: "could not start" }[b.state] || b.state;
+  p.state.textContent = st;
+  p.sizes.textContent = `${b.cpus} CPU${b.cpus === 1 ? "" : "s"} · ${size(b.mem_mb)} memory · ${b.disk_mb ? size(b.disk_mb) + " disk" : "no disk"} · ${b.net === false ? "no network" : "internet on"}${b.root ? " · root allowed" : ""}${b.kind === "agent" && b.client ? " · started by " + b.client.split(" ")[0] : ""}`;
+  // cpu
+  const hs = hist.get(b.name) || [];
+  const pct = running ? Math.min(100, (b.cpu_pct || 0) / (b.cpus || 1)) : 0;
+  p.cpu.val.textContent = running ? Math.round(pct) + "%" : "–";
+  p.cpu.sub.textContent = running ? "of " + b.cpus + " CPU" + (b.cpus === 1 ? "" : "s") + (b.accel ? " · " + (b.accel === "emulated" ? "emulated" : b.accel) : "") : "off";
+  const n = hs.length;
+  if (n > 1) {
+    const max = Math.max(25, ...hs);
+    const pts = hs.map((v, i) => [(i / 59) * 120 + (60 - n) * 120 / 59, 29 - (v / max) * 27]);
+    const d = "M" + pts.map(q => q[0].toFixed(1) + "," + q[1].toFixed(1)).join("L");
+    p.cpu.line.setAttribute("d", d);
+    p.cpu.area.setAttribute("d", d + `L${pts[n - 1][0].toFixed(1)},30L${pts[0][0].toFixed(1)},30Z`);
+  } else { p.cpu.line.setAttribute("d", ""); p.cpu.area.setAttribute("d", ""); }
+  // memory
+  const used = b.mem_used_mb || 0;
+  p.mem.val.textContent = running ? mb(used) : "–";
+  p.mem.fill.style.width = running ? Math.min(100, used / b.mem_mb * 100) + "%" : "0%";
+  p.mem.sub.textContent = "of " + size(b.mem_mb) + (running ? "" : " when on");
+  // disk
+  if (b.disk_mb) {
+    p.disk.val.textContent = mb(b.disk_used_mb || 0);
+    p.disk.fill.style.width = Math.min(100, (b.disk_used_mb || 0) / b.disk_mb * 100) + "%";
+    p.disk.sub.textContent = "of " + size(b.disk_mb) + " · kept";
+  } else {
+    p.disk.val.textContent = "–"; p.disk.fill.style.width = "0%"; p.disk.sub.textContent = "files in memory";
+  }
+  // activity
+  if (running) {
+    p.activity.hidden = false;
+    p.what.textContent = b.last ? b.last : "waiting for work";
+    p.what.title = b.last || "";
+    p.when.textContent = (b.calls ? b.calls + " step" + (b.calls === 1 ? "" : "s") + " · " : "") + (b.last_t ? ago(b.last_t, now) : "");
+  } else if (b.error && b.state !== "starting") {
+    p.activity.hidden = false; p.what.textContent = "last start failed: " + b.error; p.when.textContent = "";
+  } else p.activity.hidden = true;
+  const sig = b.state + "|" + b.kind;
+  if (sig !== c.sig) { c.sig = sig; actionsFor(c, b); if (!running && c.open) { c.open = null; p.drawer.hidden = true; } }
+}
+
+function render() {
+  if (!state) return;
+  const { host, boxes, now } = state;
+  // header chips
+  els.host.replaceChildren(
+    h("span", { class: "chip" }, h("b", { text: host.cpus }), " CPUs"),
+    h("span", { class: "chip" }, h("b", { text: mb(host.mem_total_mb) }), " memory"),
+    h("span", { class: "chip" + (host.accel === "kvm" || host.accel === "hvf" ? " ok" : " warn") }, h("b", { text: host.accel === "kvm" || host.accel === "hvf" ? "hardware speedup" : "no speedup" })));
+  els.version.textContent = "nakedbox " + state.version;
+  // overview
+  const live = boxes.filter(b => b.state === "running" || b.state === "paused");
+  const memUsed = live.reduce((s, b) => s + (b.mem_used_mb || 0), 0);
+  const cpuUsed = live.reduce((s, b) => s + (b.cpu_pct || 0), 0) / Math.max(1, host.cpus);
+  const agents = live.filter(b => b.kind === "agent").length;
+  els.ov.boxes.v.replaceChildren(String(live.length), h("small", { text: "running" }));
+  els.ov.boxes.s.textContent = `${boxes.length} in all${agents ? " · " + agents + " started by agents" : ""}${boxes.some(b => b.state === "paused") ? " · " + boxes.filter(b => b.state === "paused").length + " paused" : ""}`;
+  els.ov.mem.v.replaceChildren(mb(memUsed), h("small", { text: "used by boxes" }));
+  const other = Math.max(0, host.mem_total_mb - host.mem_free_mb - memUsed);
+  els.ov.mem.s.textContent = `${mb(host.mem_free_mb)} of ${mb(host.mem_total_mb)} free`;
+  els.membar.replaceChildren(
+    h("span", { style: `width:${memUsed / host.mem_total_mb * 100}%;background:var(--violet)`, title: "boxes" }),
+    h("span", { style: `width:${other / host.mem_total_mb * 100}%;background:#3a404a`, title: "everything else" }));
+  els.ov.cpu.v.replaceChildren(Math.round(cpuUsed) + "%", h("small", { text: "of your CPU" }));
+  els.ov.cpu.s.textContent = live.length ? "busiest: " + live.slice().sort((a, b) => (b.cpu_pct || 0) - (a.cpu_pct || 0))[0].name : "no boxes running";
+  const per = live.map(b => b.mem_used_mb || 0).filter(x => x > 1).sort((a, b) => a - b);
+  if (per.length) {
+    const m = per[Math.floor(per.length / 2)];
+    const room = Math.max(0, Math.floor((host.mem_free_mb - Math.max(512, host.mem_total_mb * 0.1)) / m));
+    els.ov.room.v.replaceChildren("~" + room, h("small", { text: "more boxes" }));
+    els.ov.room.s.textContent = `if they stay as light as now (${mb(m)} each). Busy boxes take more; nakedbox bench measures it.`;
+  } else {
+    els.ov.room.v.replaceChildren("–");
+    els.ov.room.s.textContent = "start a box to see how many more fit";
+  }
+  // cards
+  const shown = boxes.filter(b => filter === "all" || (filter === "running" ? (b.state === "running" || b.state === "paused" || b.state === "starting") : !(b.state === "running" || b.state === "paused")));
+  els.count.textContent = boxes.length ? `${shown.length} shown` : "";
+  els.empty.hidden = boxes.length > 0;
+  const seen = new Set();
+  let prev = null;
+  for (const b of shown) {
+    seen.add(b.name);
+    let c = cards.get(b.name);
+    if (!c) { c = makeCard(b.name); cards.set(b.name, c); }
+    updateCard(c, b, now);
+    const want = prev ? prev.nextSibling : els.grid.firstChild;
+    if (want !== c.el) els.grid.insertBefore(c.el, want);
+    prev = c.el;
+  }
+  for (const [n, c] of cards) if (!seen.has(n)) { c.el.remove(); if (!boxes.some(b => b.name === n)) cards.delete(n); }
+}
+
+let timer = null, failing = 0;
+async function refresh() {
+  clearTimeout(timer);
+  try {
+    state = await api("GET", "/api/state");
+    for (const b of state.boxes) {
+      const on = b.state === "running" || b.state === "paused";
+      const hs = hist.get(b.name) || [];
+      hs.push(on ? Math.min(100, (b.cpu_pct || 0) / (b.cpus || 1)) : 0);
+      while (hs.length > 60) hs.shift();
+      hist.set(b.name, hs);
+    }
+    render();
+    failing = 0;
+    els.live.className = "live";
+    els.live.lastChild.textContent = "live";
+  } catch (e) {
+    failing++;
+    els.live.className = "live off";
+    els.live.lastChild.textContent = failing > 1 ? "panel stopped? run nakedbox panel" : "reconnecting…";
+  }
+  timer = setTimeout(refresh, document.hidden ? 4000 : 1000);
+}
+buildPage();
+refresh();
+document.addEventListener("visibilitychange", () => { if (!document.hidden) refresh(); });
+</script>
+</body>
+</html>

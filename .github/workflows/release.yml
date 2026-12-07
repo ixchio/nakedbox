@@ -6,9 +6,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Version tag to create, like v0.1.0"
+        description: "Version tag to create, like v0.2.0"
         required: true
-        default: "v0.1.0"
+        default: "v0.2.0"
 
 permissions:
   contents: write
@@ -73,7 +73,9 @@ jobs:
       - name: release notes
         run: |
           {
-            echo "A tiny computer for AI agents: a whole Linux box with a shell, 250 tools and the nakedeye browser, in one file. Boots in about a second. Undo every step, rewind, and a network door that keeps agents off your computer."
+            echo "Tiny computers for AI agents: a whole Linux box with a shell, 270 tools and the nakedeye browser, in one 6 MB file. Boots in about a second. Undo every step, rewind, and a network door that keeps agents off your computer."
+            echo
+            echo "Choose each box's CPUs, memory and disk, make many with one command (\`nakedbox new agent --count 10\`), watch and control them all in \`nakedbox panel\`, and ask \`nakedbox bench\` how many your computer really runs at once."
             echo
             echo "**Install (macOS / Linux):** \`curl -fsSL https://raw.githubusercontent.com/${{ github.repository }}/main/install.sh | sh\`"
             echo

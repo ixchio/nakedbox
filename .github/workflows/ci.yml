@@ -30,5 +30,14 @@ jobs:
         env:
           NAKEDBOX_TEST_INTERNET: "1"
         run: python3 tests/e2e_mcp.py target/release/nakedbox
+      - name: many boxes, sizes, agents and the panel
+        run: python3 tests/e2e_fleet.py target/release/nakedbox
+      - name: how many boxes fit on this runner
+        run: ./target/release/nakedbox bench
       - name: same checks without hardware speedup
-        run: sudo chmod 000 /dev/kvm && ./target/release/nakedbox doctor && python3 tests/e2e_mcp.py target/release/nakedbox
+        run: |
+          sudo chmod 000 /dev/kvm
+          ./target/release/nakedbox doctor
+          python3 tests/e2e_mcp.py target/release/nakedbox
+          python3 tests/e2e_fleet.py target/release/nakedbox
+          ./target/release/nakedbox bench --max 24
