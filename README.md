@@ -4,10 +4,10 @@
 
 **A tiny computer for AI agents.**
 
-A whole Linux machine in one 5 MB file. It boots in about a second, has a shell, 270 tools and a browser that strips hidden prompt-injection text.
+A whole Linux machine in one 5 MB file. It boots in a quarter of a second, has a shell, 270 tools and a browser that strips hidden prompt-injection text.
 Every step your agent takes is recorded and can be undone, and the box can reach the internet but never your computer.
 
-[Try it in your browser](https://ixchio.github.io/nakedbox/) · [Install](#install) · [Give it to your agent](#give-it-to-your-agent) · [How it keeps you safe](#how-it-keeps-your-computer-safe)
+[Install](#install) · [Give it to your agent](#give-it-to-your-agent) · [How it keeps you safe](#how-it-keeps-your-computer-safe)
 
 ![An agent builds an app in nakedbox, gets tricked by a hidden instruction that nakedeye removes, deletes its work by mistake and rewinds](assets/demo.gif)
 
@@ -26,7 +26,7 @@ Agents are good at using computers, so we give them ours. Then one bad step, or 
 nakedbox gives the agent a computer of its own instead:
 
 - **It is a real, separate machine.** Its own Linux kernel in a virtual machine, not a folder on your disk and not a container sharing your kernel.
-- **It is tiny and fast.** 3.7 MB to download, 5.8 MB unpacked, about 11 MB of memory at rest. It boots in about a second, even on a computer without hardware speedup.
+- **It is tiny and fast.** 3.7 MB to download, 5.8 MB unpacked, about 11 MB of memory at rest. It boots in 0.25 s, and in about a second even on a computer without hardware speedup.
 - **Every step can be undone.** Each command and file write is a numbered step with the files it changed. `undo` takes steps back, `checkpoint` and `rewind` restore the whole box, and rewind also stops the programs started after the checkpoint.
 - **Its browser cannot be talked into things by invisible text.** The box comes with [nakedeye](https://github.com/ixchio/nakedeye): pages come back as the text a person would see, and hidden instructions aimed at AI are removed and flagged.
 - **It can reach the internet, never your computer.** Its only way out is one door run by nakedbox, which refuses your laptop, your home network and cloud metadata addresses, and writes down every request.
@@ -129,13 +129,13 @@ What it does not do: the box can still reach public websites, so do not copy sec
 
 ## Numbers
 
-Measured on a 4-core cloud machine without hardware speedup (plain emulation), so a laptop with KVM is faster.
+Measured on GitHub's standard Linux machines by the tests in `.github/workflows/ci.yml`, and on a 4-core cloud machine without hardware speedup.
 
 | | |
 |---|---|
 | The `nakedbox` file (Linux x86_64, static) | 5.5 MB, the whole OS inside |
 | The OS | kernel 1.4 MB + disk 2.3 MB compressed, 5.8 MB unpacked |
-| Boot to a ready box | about 1.0 s |
+| Boot to a ready box | 0.25 s with hardware speedup (KVM), about 1 s without |
 | `nakedbox run 'echo hi'` from start to finish | about 1 s |
 | Memory used inside the box at rest | 11 MB |
 | Checkpoint / rewind of the work folder | 10 to 30 ms / about 100 ms |
@@ -152,7 +152,7 @@ Measured on a 4-core cloud machine without hardware speedup (plain emulation), s
 
 ## In a browser tab
 
-`docs/` is a web page that boots the very same kernel and disk inside your browser with [v86](https://github.com/copy/v86), and lets you watch an agent build, get tricked, wreck its work and rewind. Nothing is installed and no network is used. [Try it](https://ixchio.github.io/nakedbox/).
+`docs/` is a web page that boots the very same kernel and disk inside your browser with [v86](https://github.com/copy/v86), and lets you watch an agent build, get tricked, wreck its work and rewind. Nothing is installed and no network is used. To open it: `cd docs && python3 -m http.server 8000`, then visit http://localhost:8000.
 
 ## Limits, honestly
 
