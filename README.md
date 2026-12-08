@@ -8,9 +8,11 @@ A whole Linux machine in one 6 MB file. It boots in 0.12 seconds on a laptop and
 Make one or fifty: you choose the CPUs, memory and disk of each, and watch them all on one screen.
 Every step an agent takes is recorded and can be undone, and a box can reach the internet but never your computer.
 
-[Install](#install) · [Give it to your agent](#give-it-to-your-agent) · [Many boxes](#many-boxes) · [How it keeps you safe](#how-it-keeps-your-computer-safe)
+**[Try it in your browser](https://ixchio.github.io/nakedbox/)** · [Install](#install) · [Give it to your agent](#give-it-to-your-agent) · [Why not Docker?](#why-not-docker) · [Many boxes](#many-boxes) · [How it keeps you safe](#how-it-keeps-your-computer-safe)
 
-![An agent builds an app in nakedbox, gets tricked by a hidden instruction that nakedeye removes, deletes its work by mistake and rewinds](assets/demo.gif)
+![nakedbox boots a box in 127 ms, starts 36 boxes from the panel in one click, and undoes an agent's rm -rf](assets/demo.gif)
+
+30 seconds on an ordinary laptop: a box boots in 127 ms, 36 boxes start from the panel in one click, and an agent's `rm -rf` is undone.
 
 </div>
 
@@ -35,6 +37,22 @@ nakedbox gives the agent a computer of its own instead:
 - **It can reach the internet, never your computer.** Its only way out is one door run by nakedbox, which refuses your laptop, your home network and cloud metadata addresses, and writes down every request.
 - **There is a flight recorder outside the box.** Everything the agent did is saved on your computer, where the agent cannot erase it. `nakedbox replay` shows it.
 - **It is local and free.** No account, no key, no bill. It works offline with `--no-net`.
+
+## Why not Docker?
+
+A container shares your computer's kernel, and by default it can reach your home network and your cloud's metadata address. A nakedbox is a real virtual machine whose only way out refuses both, and every step the agent takes can be undone.
+
+| | nakedbox | Docker container | Docker Sandboxes | E2B |
+|---|---|---|---|---|
+| Its own kernel (a real VM) | yes | no, it shares yours | yes | yes |
+| Where it runs | your computer | your computer | your computer or Docker's cloud | E2B's cloud |
+| Account needed | no | no | Docker sign-in | yes, with an API key |
+| Cost | free | free | free on your computer | $100 credit, then paid per second |
+| Undo one agent step at a time | yes | no | no (you can save templates) | no (you can take snapshots) |
+| Your home network and cloud metadata | blocked, while the public internet is allowed | reachable by default | blocked, like everything else a rule does not allow | out of reach, since it runs in their cloud |
+| Python, Node and pip inside | not yet | yes | yes | yes |
+
+Checked against Docker's and E2B's own docs on 8 December 2026. If something here is out of date, please open an issue.
 
 ## Install
 
@@ -281,7 +299,9 @@ A box's memory limit is only an upper bound: it takes what it uses and hands bac
 
 ## In a browser tab
 
-`docs/` is a web page that boots the very same kernel and disk inside your browser with [v86](https://github.com/copy/v86), and lets you watch an agent build, get tricked, wreck its work and rewind. Nothing is installed and no network is used. To open it: `cd docs && python3 -m http.server 8000`, then visit http://localhost:8000.
+**[Try it now](https://ixchio.github.io/nakedbox/).** The page boots the very same kernel and disk inside your browser with [v86](https://github.com/copy/v86) in about 2 seconds. Watch an agent build, get tricked, wreck its work and rewind, or type your own commands. Nothing is installed and no network is used.
+
+The page lives in `docs/`. To run it yourself: `cd docs && python3 -m http.server 8000`, then visit http://localhost:8000.
 
 ## Limits, honestly
 
