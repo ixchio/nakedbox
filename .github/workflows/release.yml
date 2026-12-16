@@ -35,7 +35,9 @@ jobs:
           git checkout -q FETCH_HEAD
       - run: rustup target add ${{ matrix.target }}
       - if: contains(matrix.target, 'musl')
-        run: sudo apt-get update && sudo apt-get install -y musl-tools ${{ contains(matrix.target, 'aarch64') && 'qemu-system-arm' || 'qemu-system-x86' }}
+        run: |
+          sudo apt-get update || echo "::warning::some apt sources did not update"
+          sudo apt-get install -y musl-tools ${{ contains(matrix.target, 'aarch64') && 'qemu-system-arm' || 'qemu-system-x86' }}
       - name: build
         shell: bash
         env:
