@@ -30,7 +30,7 @@ nakedbox gives the agent a computer of its own instead:
 
 - **It is a real, separate machine.** Its own 64-bit Linux kernel in a virtual machine, not a folder on your disk and not a container sharing your kernel.
 - **It has the tools agents expect.** Start it from any Docker image and the agent gets that system: `python:3.12` for Python with pip and git, `node:22` for Node and npm, `ubuntu:24.04` for apt. nakedbox downloads the image itself, no Docker needed, and every box made from it shares one read-only copy.
-- **It is tiny and fast.** The whole built-in OS is 5 MB packed. A plain box starts in about a second even on a computer without hardware speedup, and an image box in about two.
+- **It is tiny and fast.** The whole built-in OS is 5 MB packed. With hardware speedup a plain box starts in about 0.2 s and a Python box in a third of a second. Without it, about 1 and 2 seconds.
 - **Every step can be undone, installs too.** Each command and file write is a numbered step with the files it changed. `undo` takes steps back, `checkpoint` and `rewind` restore the whole box, and a `pip install` or `npm install` is undone like any other step.
 - **You choose its size.** 1 to 32 CPUs, 64 MB to 64 GB of memory, and a disk of its own up to 1 TB that only takes the space really used.
 - **You can run many.** One command makes ten boxes for ten agents. They are sealed off from each other, and an idle box costs tens of MB of your memory and next to no CPU. `nakedbox bench` tells you how many your computer really runs.
@@ -72,12 +72,18 @@ Check that everything works:
 ```
 $ nakedbox doctor
 nakedbox 0.3.0
-  QEMU: /usr/bin/qemu-system-x86_64 (QEMU emulator version 8.2.2 (Debian 1:8.2.2+ds-0ubuntu1.20))
-  speed: emulated CPU (still about 1 s to boot); this computer has no hardware speedup to offer (no /dev/kvm)
-  test boot: ok in 1087 ms
+  QEMU: /usr/bin/qemu-system-x86_64 (QEMU emulator version 10.2.1 (Debian 1:10.2.1+ds-1ubuntu3.4))
+  speed: hardware speedup (KVM)
+  test boot: ok in 206 ms
   Linux 6.8.12
   hello from the box
+
+  browser: reached example.com through the nakedbox door
+
+All good. Hook it up with:  claude mcp add nakedbox -- nakedbox mcp
 ```
+
+Without hardware speedup (no `/dev/kvm`, or a cloud machine without nested virtualization) it still works, emulated: the same test boot takes about a second.
 
 ## Give it to your agent
 
@@ -141,19 +147,21 @@ What happens:
 - **The agent is the image's own user** (root in most images, which is fine: the virtual machine is the wall, and the network rules live outside it). Commands start in `/work`, or in the image's own `WORKDIR`.
 - **Bigger defaults.** An image box gets 2 CPUs, 1 GB of memory and a 16 GB disk unless you say otherwise. The disk only takes what is written: a new one takes 8 MB of yours.
 
-Measured on a 4-CPU cloud machine without hardware speedup (every box emulated, the slow case):
+Measured on GitHub's 4-CPU Linux runner with hardware speedup (KVM), and on a 4-CPU cloud machine without it, where every box is emulated (the slow case):
 
-| | |
-|---|---|
-| `nakedbox pull python:3.12-slim` (41 MB download) | 6.4 s |
-| `nakedbox pull node:22-slim` (76 MB download) | 9 to 11 s |
-| `nakedbox pull ubuntu:24.04` (28 MB download) | 5.3 s |
-| `nakedbox pull python:3.12` (1.0 GB, 33,005 files) | 38 s |
-| An image box from start to ready | 1.8 to 2.3 s |
-| `pip install six` | 22 s the first time, 6 s with pip's cache warm |
-| `npm install left-pad` | 4 to 5 s |
-| Undo of that `pip install` | 45 ms |
-| Memory an idle image box takes on your computer | about 150 to 290 MB |
+| | With hardware speedup | Emulated |
+|---|---|---|
+| `nakedbox pull python:3.12-slim` (41 MB download) | 1.8 s | 6.4 s |
+| `nakedbox pull python:3.12` (1.0 GB, 33,005 files) | 12.8 s | 38 s |
+| An image box from start to ready | 0.33 s | 1.8 to 2.3 s |
+| `nakedbox run --image python:3.12 'python3 -c "print(42)"'`, start to stop | 0.39 s | 2.8 s |
+| `pip install six` | 1.8 s, then 0.6 s with pip's cache warm | 22 s, then 6 s |
+| `pip install requests` (5 packages) | 2.5 s | 24 s |
+| `npm install left-pad` (npm's own count) | 0.5 s | 3 to 5 s |
+| Undo of that `pip install` | 3 ms | 45 ms |
+| Memory an idle image box takes on your computer | about 100 MB | 150 to 360 MB (the emulator keeps the code it translated) |
+
+Other pulls, emulated: `node:22-slim` (76 MB download) 9 to 11 s, `ubuntu:24.04` (28 MB) 5.3 s.
 
 ## Use it yourself
 
@@ -161,6 +169,7 @@ Measured on a 4-CPU cloud machine without hardware speedup (every box emulated, 
 nakedbox                       # open a throwaway box and get its shell (exit leaves, nothing is kept)
 nakedbox run 'uname -a; ls /'  # start a throwaway box, run one command, print the result
 nakedbox run --cpus 4 --mem 2G --disk 10G 'nproc; free -m; df -h /work'
+nakedbox --image python:3.12 < setup.sh   # commands piped in run as one script, as root
 nakedbox replay                # what did my agent do? (latest recording)
 nakedbox flights               # all recordings
 ```
@@ -227,30 +236,44 @@ $ nakedbox bench
 
 It starts boxes in waves until your computer runs out of room or it reaches `--max` (50 if you do not say), always keeping some memory free for you. At every wave it checks that each box still answers, and at the end it tells you the real number and what each box costs.
 
-On a 4-CPU cloud machine with 16 GB of memory and no hardware speedup, where every box is emulated:
+On GitHub's 4-CPU Linux runner with 16 GB of memory and hardware speedup:
 
 ```
-nakedbox bench · this computer: 4 CPUs, 15.7 GB memory (15.3 GB free), no hardware speedup (emulated CPU)
-box size: 1 CPU, 256 MB memory, files in memory · up to 12 boxes, 4 at a time, keeping 1.6 GB of memory free for you
+nakedbox bench · this computer: 4 CPUs, 15.6 GB memory (14.5 GB free), hardware speedup
+box size: 1 CPU, 256 MB memory, files in memory · up to 50 boxes, 4 at a time, keeping 1.6 GB of memory free for you
 
-one box: started in 994 ms, a step takes 40 ms, a small CPU job 539 ms
+one box: started in 168 ms, a step takes 4 ms, a small CPU job 35 ms
 
   boxes   memory taken    idle CPU each    one step (others       all step at once
            (all boxes)                            sit idle)      (slowest of them)
-      1          93 MB             0.3%               44 ms                  38 ms
-      5         431 MB             0.2%               44 ms                 108 ms
-      9         750 MB             0.1%               42 ms                 163 ms
-     12         968 MB             0.1%               37 ms                 172 ms
+      1          64 MB             0.3%                4 ms                   5 ms
+      5         276 MB             0.0%                5 ms                  14 ms
+      9         450 MB             0.0%                5 ms                  22 ms
+     13         622 MB             0.0%                5 ms                  28 ms
+     17         795 MB             0.0%                4 ms                  34 ms
+     21         967 MB             0.1%                4 ms                  41 ms
+     25         1.1 GB             0.1%                4 ms                  47 ms
+     29         1.3 GB             0.0%                4 ms                  53 ms
+     33         1.5 GB             0.1%                4 ms                  62 ms
+     37         1.7 GB             0.1%                4 ms                  77 ms
+     41         2.0 GB             0.0%                5 ms                  95 ms
+     45         2.2 GB             0.0%                4 ms                  85 ms
+     49         2.5 GB             0.0%                4 ms                  93 ms
+     50         2.5 GB             0.0%                4 ms                  92 ms
 
-Result: 12 boxes ran at the same time on this computer, every one of them answering.
-  · each box took about 81 MB of your memory (its limit was 256 MB: a box only takes what it uses)
-  · while idle, each box used 0.1% of one CPU
-  · boxes started in 1.0 s each (median)
-  · with all 12 running, a step in one box took 37 ms (alone: 40 ms)
-  · when all 12 took a step at the very same moment, the slowest answered in 172 ms
-  · a small CPU job took 539 ms alone and 1.6 s (slowest 1.8 s) when all 12 ran it at once on 4 CPUs
-By memory alone, about 174 idle boxes like these would fit (an estimate from the numbers above; boxes doing heavy work need more).
+Result: 50 boxes ran at the same time on this computer, every one of them answering.
+  · each box took about 52 MB of your memory (its limit was 256 MB: a box only takes what it uses)
+  · while idle, each box used 0.0% of one CPU
+  · boxes started in 233 ms each (median)
+  · with all 50 running, a step in one box took 4 ms (alone: 4 ms)
+  · when all 50 took a step at the very same moment, the slowest answered in 92 ms
+  · a small CPU job took 35 ms alone and 824 ms (slowest 879 ms) when all 50 ran it at once on 4 CPUs
+Stopped at 50 because that is the --max (50); try nakedbox bench --max 100 to push further.
+By memory alone, about 255 idle boxes like these would fit (an estimate from the numbers above; boxes doing heavy work need more).
+All bench boxes are gone again.
 ```
+
+Without hardware speedup every box is emulated and still works: on a 4-CPU cloud machine boxes started in 1.0 s and took about 81 MB each, and GitHub's ARM runner (which has no speedup) also ran 50 emulated boxes at once, about 86 MB each.
 
 With nakedbox 0.2 (a 32-bit box), a laptop with hardware speedup and 3 GB of memory free ran 57 boxes at once, at about 35 MB each, and the same cloud machine ran 200.
 
@@ -280,18 +303,21 @@ What it does not do: the box can still reach public websites, so do not copy sec
 
 ## Numbers
 
-A 4-CPU cloud machine with 16 GB of memory and no hardware speedup, so every box is emulated: the slow case. `nakedbox bench` and the tests in `tests/` measure the same things on yours.
-
 | | |
 |---|---|
 | The `nakedbox` file (Linux x86_64 / arm64) | 7.4 MB / 6.8 MB, the whole OS inside |
 | The built-in OS, packed (x86_64 / arm64) | kernel 2.3 / 2.1 MB + disk 2.7 / 2.6 MB |
-| A plain box from start to ready | 1.0 s |
-| An image box from start to ready (python, node, ubuntu) | 1.8 to 2.3 s |
-| One step in a box (`echo ok`) | about 40 ms |
-| Memory an idle box takes on your computer | about 80 MB (plain), 150 to 290 MB (image) |
 | A new 16 GB box disk on your disk | 8 MB |
-| Tests | `tests/e2e_mcp.py` (23 checks), `tests/e2e_fleet.py` (47), `tests/e2e_image.py` (24), all passing for x86_64 and arm64 boxes |
+| Tests | `tests/e2e_mcp.py` (23 checks), `tests/e2e_fleet.py` (47), `tests/e2e_image.py` (24, and one more for ghcr.io), all passing for x86_64 boxes with and without hardware speedup and for arm64 boxes |
+
+Speed, on GitHub's 4-CPU Linux runner with hardware speedup (KVM) and on a 4-CPU cloud machine without it, where every box is emulated. `nakedbox bench` and the tests in `tests/` measure the same things on yours.
+
+| | With hardware speedup | Emulated |
+|---|---|---|
+| A plain box from start to ready | about 0.2 s | 1.0 s |
+| An image box from start to ready (python, node) | 0.33 s | 1.8 to 2.3 s |
+| One step in a box (`echo ok`) | 4 ms | about 40 ms |
+| Memory an idle box takes on your computer | about 52 MB (plain), 100 MB (image) | about 80 MB (plain), 150 to 360 MB (image) |
 
 A box's memory limit is only an upper bound: it takes what it uses and hands back what it stops using.
 
@@ -319,7 +345,8 @@ The page lives in `docs/`. To run it yourself: `cd docs && python3 -m http.serve
 - Shutting down your computer cuts boxes off without asking them. Everything a finished step wrote is on the box's disk by then, but a step cut off halfway can leave half-written files (the disk has no journal). `nakedbox stop --all` first is the clean way.
 - A disk's size is fixed when the box is made. CPUs and memory can be changed with `nakedbox set`, from the next start.
 - Boxes do not start by themselves after your computer restarts: `nakedbox start --all` brings them back.
-- Without hardware speedup the CPU is emulated, so heavy work in a box (a big `pip install`, compiling) is many times slower than on your computer. Idle boxes cost almost nothing.
+- Without hardware speedup the CPU is emulated, so heavy work in a box is about ten times slower: `pip install requests` takes 2.5 s with it and 24 s without. Idle boxes cost almost nothing.
+- ARM Linux with hardware speedup (KVM) has not been tried yet: GitHub's ARM runner has none, so arm64 boxes were tested emulated.
 - On Apple silicon, boxes ask macOS for its hardware speedup (HVF) and fall back to emulation. That path has not been tried on a real Mac yet.
 - Checkpoints watch files over 8 MB (plain box) or 64 MB (image box) without keeping their bytes, so rewinding cannot bring those back.
 - Windows is not supported yet.

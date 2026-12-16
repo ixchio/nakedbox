@@ -113,7 +113,7 @@ check(not e and NODE in t, f"reset into {NODE}")
 t, e = tool("run", command="node --version && npm --version")
 check(not e and re.search(r"v\d+\.", t) is not None, "node runs")
 t, e = tool("run", command="npm init -y >/dev/null && npm install --no-audit left-pad@1.3.0 2>&1 | tail -1 && node -e 'console.log(require(\"left-pad\")(\"ok\", 5, \"-\"))'")
-check(not e and "---ok" in t and "/work/node_modules/" in t and "node-compile-cache" not in t, "npm install works and lists its files, not npm's caches")
+check(not e and "---ok" in t and "/work/node_modules/" in t and "node-compile-cache" not in t and "/.npm" not in t, "npm install works and lists its files, not npm's caches")
 t, e = tool("run", command="node -e 'fetch(\"https://registry.npmjs.org/left-pad\").then(r => console.log(\"fetch\", r.status))'")
 check("fetch 200" in t and "Warning" not in t, "Node's own fetch goes through the door, without warnings")
 

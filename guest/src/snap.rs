@@ -168,7 +168,8 @@ fn is_cache(p: &str) -> bool {
     };
     matches!(
         rest,
-        ".cache" | ".npm/_cacache" | ".npm/_logs" | ".npm/_npx" | ".yarn/berry/cache" | ".local/share/pnpm" | ".cargo/registry" | ".cargo/git" | "go/pkg/mod"
+        // ~/.npm is all cache and logs (npm keeps its settings in ~/.npmrc)
+        ".cache" | ".npm" | ".yarn/berry/cache" | ".local/share/pnpm" | ".bun/install/cache" | ".cargo/registry" | ".cargo/git" | "go/pkg/mod" | ".m2/repository" | ".gradle/caches"
     )
 }
 
@@ -1202,7 +1203,11 @@ mod tests {
     fn caches_are_not_tracked() {
         assert!(is_cache("/root/.cache"));
         assert!(is_cache("/home/agent/.cache"));
-        assert!(is_cache("/home/node/.npm/_cacache"));
+        assert!(is_cache("/home/node/.npm"));
+        assert!(is_cache("/root/.npm"));
+        assert!(!is_cache("/root/.npmrc"));
+        assert!(is_cache("/root/.bun/install/cache"));
+        assert!(!is_cache("/root/.bun/bin"));
         assert!(!is_cache("/root/.cachex"));
         assert!(!is_cache("/home/agent"));
         assert!(!is_cache("/work/.cache"));

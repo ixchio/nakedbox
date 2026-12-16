@@ -95,6 +95,7 @@ other boxes.
 ONE BOX, RIGHT NOW
   nakedbox                 open a throwaway box and get its shell (exit leaves)
   nakedbox --image python:3.12          the same, inside the python:3.12 image
+  nakedbox < setup.sh      run the commands piped in as one script, as root
   nakedbox run '<cmd>'     start a throwaway box, run one command, print it
   nakedbox run --image node:22 'npm i left-pad && node -e ...'
   nakedbox mcp             MCP server: give Claude Code, Cursor, Codex... a box
@@ -223,7 +224,7 @@ fn run_once(o: &Opts, cmd: &str, timeout: f64, show_time: bool) -> i32 {
             return 125;
         }
     };
-    let r = b.call(json!({"op":"run","cmd":cmd,"timeout":timeout}), Duration::from_secs_f64(timeout + 30.0));
+    let r = b.call(json!({"op":"run","cmd":cmd,"timeout":timeout,"root":o.root}), Duration::from_secs_f64(timeout + 30.0));
     let code = match r {
         Ok(v) => {
             emit(v["stdout"].as_str().unwrap_or(""), v["stderr"].as_str().unwrap_or(""));
@@ -368,6 +369,23 @@ fn main() {
         drop(std::panic::take_hook());
     }
     let code = match cmd.as_str() {
+        // commands piped in (echo 'pip install six' | nakedbox --image python:3.12) run as one
+        // script in a fresh box, as root like the shell: a console would drop what arrives
+        // before the box is up
+        "" | "shell" if unsafe { libc::isatty(0) } == 0 => {
+            let mut script = String::new();
+            match std::io::Read::read_to_string(&mut std::io::stdin(), &mut script) {
+                Err(e) => {
+                    eprintln!("nakedbox: could not read the commands piped in: {e}");
+                    2
+                }
+                Ok(_) if script.trim().is_empty() => {
+                    eprintln!("nakedbox: nothing to run (pipe commands in, or start it in a terminal for a shell)");
+                    2
+                }
+                Ok(_) => run_once(&Opts { root: true, ..o.clone() }, &script, timeout, show_time),
+            }
+        }
         "" | "shell" => match vm::interactive(&o) {
             Ok(c) => c,
             Err(e) => {
