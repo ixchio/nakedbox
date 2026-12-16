@@ -7,7 +7,7 @@ GEN=${GEN_INIT_CPIO:?set GEN_INIT_CPIO to linux/usr/gen_init_cpio}
 SRC=$HERE/rootfs
 L=$(mktemp)
 {
-for d in /bin /sbin /usr /usr/bin /usr/sbin /etc /proc /sys /dev /run /home /var /var/log /srv /mnt /opt /lib; do echo "dir $d 0755 0 0"; done
+for d in /bin /sbin /usr /usr/bin /usr/sbin /etc /proc /sys /dev /run /home /var /var/log /srv /mnt /opt /lib /nb; do echo "dir $d 0755 0 0"; done
 echo "dir /tmp 1777 0 0"
 echo "dir /root 0700 0 0"
 echo "nod /dev/console 0600 0 0 c 5 1"
@@ -29,7 +29,10 @@ if [ -d "$SRC/overlay" ]; then
   done
 fi
 echo "file /bin/busybox $BB 0755 0 0"
-"$BB" --list-full | while read -r p; do
+# its commands, from the box's busybox, or when that cannot run on this computer (an ARM box
+# built on an Intel PC), from this computer's build of the same busybox
+APPLETS=$("$BB" --list-full 2>/dev/null || "${BB_HOST:?$BB cannot run here: set BB_HOST to a busybox of the same version that can}" --list-full)
+echo "$APPLETS" | while read -r p; do
   case "$p" in bin/busybox) continue;; esac
   echo "slink /$p /bin/busybox 0777 0 0"
 done

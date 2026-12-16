@@ -16,6 +16,55 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+/// The door's own name, for the box (a .invalid name can never be a real site).
+pub const DOOR_HOST: &str = "nakedbox.invalid";
+
+/// Certificates to hand to a box: those in NAKEDBOX_CA, or else the ones in SSL_CERT_FILE
+/// that are not public roots (a company proxy that looks inside https signs with those, and
+/// programs in the box would otherwise refuse every https site). NAKEDBOX_CA=off hands none.
+pub fn extra_ca_pem() -> Option<&'static str> {
+    static PEM: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    PEM.get_or_init(|| {
+        use rustls::pki_types::{pem::PemObject, CertificateDer};
+        let own = std::env::var("NAKEDBOX_CA").ok().filter(|v| !v.is_empty());
+        if matches!(own.as_deref(), Some("off" | "none" | "0")) {
+            return None;
+        }
+        let path = own.clone().or_else(|| std::env::var("SSL_CERT_FILE").ok().filter(|v| !v.is_empty()))?;
+        let public: std::collections::HashSet<(&[u8], &[u8])> =
+            webpki_roots::TLS_SERVER_ROOTS.iter().map(|t| (t.subject.as_ref(), t.subject_public_key_info.as_ref())).collect();
+        let mut out = String::new();
+        for c in CertificateDer::pem_file_iter(&path).ok()?.flatten() {
+            let keep = own.is_some()
+                || webpki::anchor_from_trusted_cert(&c).map(|t| !public.contains(&(t.subject.as_ref(), t.subject_public_key_info.as_ref()))).unwrap_or(false);
+            if keep {
+                out.push_str(&pem(&c));
+            }
+        }
+        (!out.is_empty()).then_some(out)
+    })
+    .as_deref()
+}
+
+fn pem(der: &[u8]) -> String {
+    let b = crate::b64(der);
+    let mut s = String::from("-----BEGIN CERTIFICATE-----\n");
+    for line in b.as_bytes().chunks(64) {
+        s.push_str(std::str::from_utf8(line).unwrap_or(""));
+        s.push('\n');
+    }
+    s.push_str("-----END CERTIFICATE-----\n");
+    s
+}
+
+/// Put the certificates where this box's door finds them. True when there are any.
+pub fn write_extra_ca(rundir: &Path) -> bool {
+    match extra_ca_pem() {
+        Some(p) => fs::write(rundir.join("ca.pem"), p).is_ok(),
+        None => false,
+    }
+}
+
 pub fn blocked_ip(ip: &IpAddr) -> Option<&'static str> {
     match ip {
         IpAddr::V4(v) => {
@@ -78,12 +127,13 @@ fn no_proxy_match(host: &str) -> bool {
     })
 }
 
-struct Upstream {
-    addr: String,
-    auth: Option<String>,
+pub struct Upstream {
+    pub addr: String,
+    pub auth: Option<String>,
 }
 
-fn upstream_for(host: &str) -> Option<Upstream> {
+/// Your own proxy, when this computer reaches the internet through one (HTTPS_PROXY).
+pub fn upstream_for(host: &str) -> Option<Upstream> {
     if no_proxy_match(host) {
         return None;
     }
@@ -266,6 +316,17 @@ pub fn conn(rundir: &str) {
         let _ = path;
         (h, p, target.clone(), false)
     };
+    if host.trim_end_matches('.').eq_ignore_ascii_case(DOOR_HOST) {
+        // the door's own page: certificates the box should trust (asked for once, at boot)
+        let (code, body) = match fs::read(rundir.join("ca.pem")) {
+            Ok(b) => ("200 OK", b),
+            Err(_) => ("404 Not Found", b"no extra certificates\n".to_vec()),
+        };
+        let _ = guest.write_all(format!("HTTP/1.1 {code}\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len()).as_bytes());
+        let _ = guest.write_all(&body);
+        log(rundir, json!({"t": now_secs(), "method": method, "host": host, "port": port, "url": url, "allowed": true, "via": "the door itself", "down": body.len()}));
+        return;
+    }
     let https_origin = !connect && target.starts_with("https://");
     let (mut remote, via) = match dial(&host, port, &allow) {
         Ok(x) => x,
@@ -337,28 +398,6 @@ pub fn conn(rundir: &str) {
 }
 
 
-#[allow(deprecated)]
-fn tls_config() -> Arc<rustls::ClientConfig> {
-    let mut roots = rustls::RootCertStore::empty();
-    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-    // Also trust a company or system bundle when the computer points to one.
-    if let Ok(p) = std::env::var("SSL_CERT_FILE") {
-        use rustls::pki_types::{pem::PemObject, CertificateDer};
-        if let Ok(iter) = CertificateDer::pem_file_iter(&p) {
-            for c in iter.flatten() {
-                let _ = roots.add(c);
-            }
-        }
-    }
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let cfg = rustls::ClientConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()
-        .expect("tls versions")
-        .with_root_certificates(roots)
-        .with_no_client_auth();
-    Arc::new(cfg)
-}
-
 /// The box asked for an https:// address in plain form (busybox wget does this):
 /// make the TLS connection here, checking the certificate, and pass the bytes on.
 fn fetch_tls(host: &str, tcp: TcpStream, head: &[u8], body: &[u8], guest: &mut UnixStream, raw_head: &str) -> (u64, u64, Option<String>) {
@@ -366,7 +405,7 @@ fn fetch_tls(host: &str, tcp: TcpStream, head: &[u8], body: &[u8], guest: &mut U
         Ok(n) => n,
         Err(e) => return (0, 0, Some(format!("bad host name: {e}"))),
     };
-    let conn = match rustls::ClientConnection::new(tls_config(), name) {
+    let conn = match rustls::ClientConnection::new(crate::http::tls_config(), name) {
         Ok(c) => c,
         Err(e) => return (0, 0, Some(e.to_string())),
     };

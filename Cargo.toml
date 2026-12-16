@@ -1,19 +1,22 @@
 [package]
 name = "nakedbox"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
-description = "Tiny computers for AI agents: a 6 MB Linux box with a shielded browser, rewind and a flight recorder. Make many, each with its own CPUs, memory and disk"
+description = "Tiny computers for AI agents: a 64-bit Linux box that boots in a second, runs any Docker image (Python, Node, pip, npm) without Docker, and rewinds every step"
 license = "MIT"
 repository = "https://github.com/ixchio/nakedbox"
 readme = "README.md"
-keywords = ["ai-agents", "sandbox", "mcp", "microvm", "browser"]
+keywords = ["ai-agents", "sandbox", "mcp", "docker", "python"]
 
 [dependencies]
 serde_json = "1"
 libc = "0.2"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
 webpki-roots = "1"
-miniz_oxide = "0.8"
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+ruzstd = { version = "0.8", default-features = false, features = ["std"] }
+ring = "0.17"
+rustls-webpki = { version = "0.103", default-features = false, features = ["std", "ring"] }
 
 [profile.release]
 opt-level = "s"

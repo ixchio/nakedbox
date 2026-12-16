@@ -12,10 +12,15 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-/// Most CPUs one box can have (the box's kernel is built for 8).
-pub const MAX_CPUS: u32 = 8;
-/// Memory range for one box in MB (a 32-bit box can use up to about 3 GB).
-pub const MEM_RANGE: (u32, u32) = (64, 3072);
+/// Most CPUs one box can have (the box's kernel is built for 32).
+pub const MAX_CPUS: u32 = 32;
+/// Memory range for one box in MB.
+pub const MEM_RANGE: (u32, u32) = (64, 65536);
+/// An image box's memory and CPUs unless you say otherwise: Python and Node want room.
+pub const IMAGE_MEM: u32 = 1024;
+pub const IMAGE_CPUS: u32 = 2;
+/// An image box's own disk unless you say otherwise (sparse: it takes only what is written).
+pub const IMAGE_DISK_MB: u64 = 16 << 10;
 /// Disk range for one box in MB. Disks are sparse: they only take the space really written.
 pub const DISK_RANGE: (u64, u64) = (32, 1 << 20);
 
@@ -39,6 +44,12 @@ pub struct Opts {
     pub cpus_set: bool,
     pub mem_set: bool,
     pub disk_set: bool,
+    /// an image to work in (python:3.12, node:22, ubuntu ...), pulled on first use
+    pub image: Option<String>,
+    /// a named box keeps the exact image it was made from (its digest)
+    pub image_digest: Option<String>,
+    /// say what happens while an image is pulled (on stderr)
+    pub progress: bool,
 }
 
 impl Default for Opts {
@@ -58,6 +69,27 @@ impl Default for Opts {
             cpus_set: false,
             mem_set: false,
             disk_set: false,
+            image: None,
+            image_digest: None,
+            progress: true,
+        }
+    }
+}
+
+impl Opts {
+    /// An image box gets more room unless sizes were given: 1 GB, 2 CPUs and its own disk.
+    pub fn image_defaults(&mut self) {
+        if self.image.is_none() {
+            return;
+        }
+        if !self.mem_set {
+            self.mem = self.mem.max(IMAGE_MEM);
+        }
+        if !self.cpus_set {
+            self.cpus = self.cpus.max(IMAGE_CPUS.min(host_cpus()));
+        }
+        if self.disk_mb == 0 && !self.disk_set {
+            self.disk_mb = IMAGE_DISK_MB;
         }
     }
 }
@@ -81,7 +113,7 @@ pub fn parse_mb(s: &str) -> Option<u64> {
 }
 
 pub fn fmt_mb(mb: u64) -> String {
-    if mb >= 1024 && mb % 1024 == 0 {
+    if mb >= 1024 && mb.is_multiple_of(1024) {
         format!("{} GB", mb / 1024)
     } else if mb >= 1024 {
         format!("{:.1} GB", mb as f64 / 1024.0)
@@ -117,7 +149,7 @@ pub fn find_qemu(o: &Opts) -> Result<String, String> {
     for extra in ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin"] {
         dirs.push(PathBuf::from(extra));
     }
-    for name in ["qemu-system-i386", "qemu-system-x86_64"] {
+    for name in [QEMU] {
         for d in &dirs {
             let p = d.join(name);
             if p.is_file() {
@@ -128,17 +160,35 @@ pub fn find_qemu(o: &Opts) -> Result<String, String> {
     Err(qemu_help())
 }
 
+/// The QEMU that runs boxes like this computer: x86_64 boxes here, ARM boxes on ARM.
+pub const QEMU: &str = if cfg!(target_arch = "x86_64") { "qemu-system-x86_64" } else { "qemu-system-aarch64" };
+
 pub fn qemu_help() -> String {
+    let x86 = cfg!(target_arch = "x86_64");
     let how = if cfg!(target_os = "macos") {
         "brew install qemu"
     } else if Path::new("/etc/debian_version").exists() {
-        "sudo apt install qemu-system-x86"
+        if x86 {
+            "sudo apt install qemu-system-x86"
+        } else {
+            "sudo apt install qemu-system-arm"
+        }
     } else if Path::new("/etc/fedora-release").exists() {
-        "sudo dnf install qemu-system-x86"
+        if x86 {
+            "sudo dnf install qemu-system-x86"
+        } else {
+            "sudo dnf install qemu-system-aarch64"
+        }
     } else if Path::new("/etc/arch-release").exists() {
-        "sudo pacman -S qemu-system-x86"
-    } else {
+        if x86 {
+            "sudo pacman -S qemu-system-x86"
+        } else {
+            "sudo pacman -S qemu-system-aarch64"
+        }
+    } else if x86 {
         "install QEMU (the qemu-system-x86 package)"
+    } else {
+        "install QEMU (the qemu-system-aarch64 package)"
     };
     format!("nakedbox needs QEMU to run its tiny computer. Install it with:\n\n    {how}\n\nthen try again.")
 }
@@ -157,25 +207,62 @@ fn qemu_has_page_reporting(qemu: &str) -> bool {
     })
 }
 
-/// Hardware speedup if this computer has it, plain emulation otherwise.
-pub fn accel() -> (Vec<String>, &'static str) {
-    let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
-    if cfg!(target_os = "linux") && cfg!(target_arch = "x86_64") {
-        if fs::OpenOptions::new().read(true).write(true).open("/dev/kvm").is_ok() {
-            return (s(&["-accel", "kvm", "-cpu", "host"]), "kvm");
-        }
-    }
-    // Without hardware speedup QEMU translates the box's code into a cache that
-    // otherwise grows toward 1 GB per box; a capped cache keeps boxes light.
-    let tcg = format!("tcg,tb-size={}", std::env::var("NAKEDBOX_TB_MB").ok().and_then(|v| v.parse::<u32>().ok()).unwrap_or(TB_MB).clamp(8, 1024));
-    if cfg!(target_os = "macos") && cfg!(target_arch = "x86_64") {
-        return (vec!["-accel".into(), "hvf".into(), "-accel".into(), tcg, "-cpu".into(), "max".into()], "hvf");
-    }
-    (vec!["-accel".into(), tcg, "-cpu".into(), "max".into()], "emulated")
+/// Does macOS offer its hypervisor here? (Not inside most virtual machines, such as CI runners.)
+#[cfg(target_os = "macos")]
+fn hv_support() -> bool {
+    let mut v: libc::c_int = 0;
+    let mut n = std::mem::size_of::<libc::c_int>();
+    let name = c"kern.hv_support";
+    unsafe { libc::sysctlbyname(name.as_ptr(), &mut v as *mut _ as *mut libc::c_void, &mut n, std::ptr::null_mut(), 0) == 0 && v == 1 }
 }
 
-/// Code cache for emulated boxes, in MB.
+#[cfg(not(target_os = "macos"))]
+fn hv_support() -> bool {
+    false
+}
+
+fn kvm_ok() -> bool {
+    cfg!(target_os = "linux") && fs::OpenOptions::new().read(true).write(true).open("/dev/kvm").is_ok()
+}
+
+/// Hardware speedup if this computer has it, plain emulation otherwise. NAKEDBOX_ACCEL=kvm, hvf
+/// or tcg picks one.
+pub fn accel() -> (Vec<String>, &'static str) {
+    accel_with(TB_MB)
+}
+
+/// `tb_mb`: the emulator's code cache. Without hardware speedup QEMU translates the box's code
+/// into a cache that otherwise grows toward 1 GB per box; a capped one keeps boxes light.
+pub fn accel_with(tb_mb: u32) -> (Vec<String>, &'static str) {
+    let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+    let want = std::env::var("NAKEDBOX_ACCEL").unwrap_or_default().to_ascii_lowercase();
+    let tb = std::env::var("NAKEDBOX_TB_MB").ok().and_then(|v| v.parse::<u32>().ok()).unwrap_or(tb_mb).clamp(8, 2048);
+    let tcg = format!("tcg,tb-size={tb}");
+    // an emulated ARM CPU checks its pointer signatures with a cheap stand-in (much faster)
+    let cpu_max = if cfg!(target_arch = "aarch64") { "max,pauth-impdef=on" } else { "max" };
+    if (want.is_empty() || want == "kvm") && kvm_ok() {
+        return (s(&["-accel", "kvm", "-cpu", "host"]), "kvm");
+    }
+    if (want.is_empty() || want == "hvf") && cfg!(target_os = "macos") && hv_support() {
+        return (vec!["-accel".into(), "hvf".into(), "-accel".into(), tcg, "-cpu".into(), "max".into()], "hvf");
+    }
+    (vec!["-accel".into(), tcg, "-cpu".into(), cpu_max.into()], "emulated")
+}
+
+/// The machine a box is: a plain PC on x86, QEMU's "virt" board on ARM.
+fn machine(accel: &str) -> Vec<String> {
+    if cfg!(target_arch = "x86_64") {
+        vec!["-M".into(), "pc".into()]
+    } else {
+        // GICv3 handles more than 8 CPUs; with KVM the host's own kind
+        let gic = if accel == "kvm" { "host" } else { "3" };
+        vec!["-M".into(), format!("virt,gic-version={gic}")]
+    }
+}
+
+/// Code cache for emulated boxes, in MB (image boxes run far more code: Python, Node).
 const TB_MB: u32 = 24;
+const TB_MB_IMAGE: u32 = 256;
 
 /// How fast this computer's cycle counter runs, in kHz, when that is known. A box is told it at
 /// boot. Without it the box times the counter against a timer chip in its first moments, and
@@ -325,6 +412,7 @@ fn sweep_stale(base: &Path) {
         let Ok(f) = fs::File::open(e.path().join("alive")) else { continue };
         if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
             let _ = fs::remove_dir_all(e.path());
+            let _ = fs::remove_file(scratch_dir().join(format!("{}.img", name.to_string_lossy())));
         }
     }
 }
@@ -362,27 +450,64 @@ pub struct BoxVm {
     #[allow(dead_code)]
     pub opts: Opts,
     temp_disk: Option<PathBuf>,
+    /// the image this box works in
+    pub image: Option<crate::images::Base>,
 }
 
-fn base_args(o: &Opts, qemu: &str, kernel: &Path, initrd: &Path, append: &str) -> Vec<String> {
-    let (acc, _) = accel();
-    let mut a: Vec<String> = acc;
+fn base_args(o: &Opts, qemu: &str, kernel: &Path, initrd: &Path, append: &str) -> (Vec<String>, &'static str) {
+    let (acc, label) = accel_with(if o.image.is_some() { TB_MB_IMAGE } else { TB_MB });
+    let mut a: Vec<String> = machine(label);
+    a.extend(acc);
     for x in [
-        "-M", "pc", "-m", &o.mem.to_string(), "-nodefaults", "-no-user-config", "-display", "none", "-vga", "none",
+        "-m", &o.mem.to_string(), "-nodefaults", "-no-user-config", "-display", "none",
         "-no-reboot", "-kernel", &kernel.to_string_lossy(), "-initrd", &initrd.to_string_lossy(), "-append", append,
         "-device", "virtio-rng-pci",
     ] {
         a.push(x.to_string());
     }
     if o.cpus > 1 {
-        // one CPU per socket: the box finds its CPUs in the firmware's MP table, which lists sockets
-        a.extend(["-smp".into(), format!("{0},sockets={0},cores=1,threads=1", o.cpus)]);
+        if cfg!(target_arch = "x86_64") {
+            // one CPU per socket: the box finds its CPUs in the firmware's MP table, which lists sockets
+            a.extend(["-smp".into(), format!("{0},sockets={0},cores=1,threads=1", o.cpus)]);
+        } else {
+            a.extend(["-smp".into(), o.cpus.to_string()]);
+        }
     }
     if qemu_has_page_reporting(qemu) {
         // the box hands memory it no longer uses back to your computer
         a.extend(["-device".into(), "virtio-balloon-pci,free-page-reporting=on".into()]);
     }
-    a
+    (a, label)
+}
+
+/// The line to the brain inside the box: a virtio port named nb.agent (fast, and the same on
+/// every kind of computer).
+fn agent_args(sock: &Path) -> Vec<String> {
+    vec![
+        "-device".into(),
+        "virtio-serial-pci,max_ports=2".into(),
+        "-chardev".into(),
+        format!("socket,id=agent,path={},server=on,wait=on", sock.display()),
+        "-device".into(),
+        "virtserialport,chardev=agent,name=nb.agent".into(),
+    ]
+}
+
+/// A disk for the box, which finds it by its serial number: nb-disk (its own), nb-base (an
+/// image, shared read-only by every box made from it), nb-new (a builder writes an image).
+fn drive_args(path: &Path, serial: &str, read_only: bool) -> Vec<String> {
+    static N: AtomicU64 = AtomicU64::new(0);
+    let id = format!("d{}", N.fetch_add(1, Ordering::SeqCst));
+    // Blocks of zeros are not stored: a freshly formatted disk takes almost no space on yours.
+    // (QEMU would glue the box's writes together first, and a write that is not all zeros is
+    // stored whole, so it is told not to.)
+    let (drive, dev) = if read_only { (",readonly=on", "") } else { (",discard=unmap,detect-zeroes=unmap", ",request-merging=off") };
+    vec![
+        "-drive".into(),
+        format!("file={},if=none,id={id},format=raw,cache=writeback{drive}", path.display()),
+        "-device".into(),
+        format!("virtio-blk-pci,drive={id},serial={serial}{dev}"),
+    ]
 }
 
 fn net_args(o: &Opts, rd: &Path) -> Vec<String> {
@@ -405,25 +530,31 @@ fn write_policy(o: &Opts, rd: &Path) -> Result<(), String> {
     fs::write(rd.join("policy.json"), pol.to_string()).map_err(|e| e.to_string())
 }
 
-fn append_line(o: &Opts, mode: &str) -> String {
+fn append_line(o: &Opts, mode: &str, extra_ca: bool) -> String {
     // checkpoint copies may use about a quarter of the box's memory (16 to 160 MB)
     let store = (o.mem / 4).clamp(16, 160);
-    let mut s = format!("console=ttyS0 quiet loglevel=3 panic=-1 tsc=reliable rcupdate.rcu_expedited=1 nb.mode={mode} nb.store={store}");
-    // The emulator's timers work and run at a known speed (its timer chip counts in billionths of
-    // a second), so the box neither tests nor measures them: that takes 0.2 s of a boot, and the
-    // measurement goes wrong when many boxes start at the same moment.
-    s.push_str(" no_timer_check nb.apic_hz=1000000000");
+    let con = if cfg!(target_arch = "x86_64") { "ttyS0" } else { "ttyAMA0" };
+    let mut s = format!("console={con} quiet loglevel=3 panic=-1 rcupdate.rcu_expedited=1 nb.mode={mode} nb.store={store}");
+    if cfg!(target_arch = "x86_64") {
+        // The emulator's timers work and run at a known speed (its timer chip counts in billionths
+        // of a second), so the box neither tests nor measures them: that takes 0.2 s of a boot,
+        // and the measurement goes wrong when many boxes start at the same moment.
+        s.push_str(" tsc=reliable no_timer_check nb.apic_hz=1000000000");
+        if let Some(khz) = host_tsc_khz() {
+            s.push_str(&format!(" tsc_early_khz={khz}"));
+        }
+    }
     // Memory the box has stopped using goes back to your computer in pieces of 64 KB and up
     // (the kernel's own default is 4 MB, which a busy box rarely has free in one piece).
     s.push_str(" page_reporting.page_reporting_order=4");
-    if let Some(khz) = host_tsc_khz() {
-        s.push_str(&format!(" tsc_early_khz={khz}"));
-    }
     if let Some(n) = &o.name {
         s.push_str(&format!(" nb.name={n}"));
     }
     if o.net {
         s.push_str(" nb.net=proxy");
+        if extra_ca {
+            s.push_str(" nb.ca=1");
+        }
     }
     if o.root {
         s.push_str(" nb.root=1");
@@ -445,9 +576,69 @@ pub fn ensure_disk(path: &Path, mb: u64) -> Result<(), String> {
     Ok(())
 }
 
-fn disk_args(path: &Path) -> Vec<String> {
-    // blocks of zeros are not stored: a freshly formatted disk takes almost no space on yours
-    vec!["-drive".into(), format!("file={},if=virtio,format=raw,cache=writeback,discard=unmap,detect-zeroes=unmap", path.display())]
+/// What a box needs besides the built-in kernel: its disks (an image's shared one, its own),
+/// and certificates for the door to hand over.
+struct Disks {
+    args: Vec<String>,
+    /// a throwaway disk, deleted with the box
+    temp: Option<PathBuf>,
+    extra_ca: bool,
+    image: Option<crate::images::Base>,
+}
+
+fn disks(o: &Opts, rd: &Path) -> Result<Disks, String> {
+    let mut d = Disks { args: vec![], temp: None, extra_ca: false, image: None };
+    if o.image.is_some() || o.image_digest.is_some() {
+        let base = crate::images::base_for(o)?;
+        d.args.extend(drive_args(&base.disk, "nb-base", true));
+        d.image = Some(base);
+    }
+    if o.disk_mb > 0 {
+        let p = match &o.disk_path {
+            Some(p) => p.clone(),
+            None => {
+                let p = scratch_disk(rd);
+                d.temp = Some(p.clone());
+                p
+            }
+        };
+        ensure_disk(&p, o.disk_mb)?;
+        d.args.extend(drive_args(&p, "nb-disk", false));
+    }
+    if o.net {
+        d.extra_ca = crate::proxy::write_extra_ca(rd);
+    }
+    Ok(d)
+}
+
+/// Where a throwaway box keeps its own disk: next to its run folder, unless that is in memory
+/// (a tmpfs /tmp would hold a whole pip install in RAM), then in nakedbox's own folder.
+fn scratch_disk(rd: &Path) -> PathBuf {
+    let id = rd.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    if in_memory_fs(rd) {
+        let d = scratch_dir();
+        let _ = fs::create_dir_all(&d);
+        d.join(format!("{id}.img"))
+    } else {
+        rd.join("disk.img")
+    }
+}
+
+pub fn scratch_dir() -> PathBuf {
+    crate::fleet::home_dir().join("scratch")
+}
+
+#[cfg(target_os = "linux")]
+fn in_memory_fs(p: &Path) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    let c = std::ffi::CString::new(p.as_os_str().as_bytes()).unwrap_or_default();
+    let mut st: libc::statfs = unsafe { std::mem::zeroed() };
+    unsafe { libc::statfs(c.as_ptr(), &mut st) == 0 && st.f_type as i64 == 0x0102_1994 }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn in_memory_fs(_: &Path) -> bool {
+    false
 }
 
 /// Open a box with its console on this terminal (a root shell for you).
@@ -456,18 +647,145 @@ pub fn interactive(o: &Opts) -> Result<i32, String> {
     let qemu = find_qemu(o)?;
     let rd = rundir(None)?;
     write_policy(o, &rd)?;
-    let mut args = base_args(o, &qemu, &k, &i, &append_line(o, "shell"));
+    let d = match disks(o, &rd) {
+        Ok(d) => d,
+        Err(e) => {
+            rundir_done(&rd);
+            return Err(e);
+        }
+    };
+    let (mut args, _) = base_args(o, &qemu, &k, &i, &append_line(o, "shell", d.extra_ca));
     args.extend(["-chardev".into(), "stdio,id=con,signal=off".into(), "-serial".into(), "chardev:con".into()]);
     args.extend(net_args(o, &rd));
     args.extend(["-monitor".into(), format!("unix:{},server=on,wait=off", rd.join("mon.sock").display())]);
-    if o.disk_mb > 0 {
-        let p = o.disk_path.clone().unwrap_or_else(|| rd.join("disk.img"));
-        ensure_disk(&p, o.disk_mb)?;
-        args.extend(disk_args(&p));
+    args.extend(d.args);
+    if o.verbose {
+        eprintln!("nakedbox: {qemu} {}", args.join(" "));
     }
     let st = Command::new(&qemu).args(&args).status();
+    if let Some(t) = &d.temp {
+        let _ = fs::remove_file(t);
+    }
     rundir_done(&rd);
     Ok(st.map_err(|e| format!("could not start {qemu}: {e}"))?.code().unwrap_or(0))
+}
+
+/// A builder box: it formats `disk` (one inode per `ratio` bytes) and writes onto it the image
+/// stream that `feed` sends, then stops. Returns what it reported.
+pub fn build_image(o: &Opts, disk: &Path, ratio: u64, feed: impl FnOnce(&mut UnixStream) -> Result<(), String>) -> Result<Value, String> {
+    let (k, i) = image::ensure()?;
+    let qemu = find_qemu(o)?;
+    let rd = rundir(None)?;
+    let res = (|| {
+        let bo = Opts { mem: 512, cpus: 1, net: false, image: None, name: None, root: false, ..o.clone() };
+        let mut append = append_line(&bo, "build", false);
+        append.push_str(&format!(" nb.ratio={ratio}"));
+        let sock = rd.join("agent.sock");
+        let (mut args, _) = base_args(&bo, &qemu, &k, &i, &append);
+        args.extend(["-serial".into(), format!("file:{}", rd.join("console.log").display())]);
+        args.extend(agent_args(&sock));
+        args.extend(drive_args(disk, "nb-new", false));
+        if o.verbose {
+            eprintln!("nakedbox: {qemu} {}", args.join(" "));
+        }
+        let mut cmd = Command::new(&qemu);
+        cmd.args(&args).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped());
+        die_with_parent(&mut cmd);
+        let mut child = cmd.spawn().map_err(|e| format!("could not start {qemu}: {e}"))?;
+        let console = || fs::read_to_string(rd.join("console.log")).unwrap_or_default().lines().rev().take(8).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join("\n");
+        let mut stream = None;
+        for _ in 0..4000 {
+            if let Ok(s) = UnixStream::connect(&sock) {
+                stream = Some(s);
+                break;
+            }
+            if let Ok(Some(_)) = child.try_wait() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let Some(mut stream) = stream else {
+            let _ = child.kill();
+            let _ = child.wait();
+            let mut err = String::new();
+            if let Some(mut e) = child.stderr.take() {
+                let _ = e.read_to_string(&mut err);
+            }
+            return Err(format!("QEMU did not start: {}", err.trim()));
+        };
+        // what the builder says, read alongside (it may stop early, say when its disk is full)
+        let (tx, rx) = mpsc::channel::<Value>();
+        let rs = stream.try_clone().map_err(|e| e.to_string())?;
+        std::thread::spawn(move || {
+            let mut r = BufReader::new(rs.try_clone().expect("socket"));
+            let mut line = Vec::new();
+            loop {
+                line.clear();
+                match r.read_until(b'\n', &mut line) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {}
+                }
+                if let Ok(v) = serde_json::from_slice::<Value>(&line) {
+                    let end = v["event"] == "built";
+                    let _ = tx.send(v);
+                    if end {
+                        break;
+                    }
+                }
+            }
+            // stop a feed that is still sending: nobody reads it any more
+            let _ = rs.shutdown(std::net::Shutdown::Both);
+        });
+        let started = Instant::now();
+        loop {
+            match rx.recv_timeout(Duration::from_millis(200)) {
+                Ok(v) if v["event"] == "building" => break,
+                Ok(v) if v["event"] == "built" => return Err(v["error"].as_str().unwrap_or("the builder stopped").to_string()),
+                Ok(_) => {}
+                Err(mpsc::RecvTimeoutError::Timeout) if started.elapsed() < Duration::from_secs(180) => {
+                    if let Ok(Some(_)) = child.try_wait() {
+                        return Err(format!("the builder box stopped while starting: {}", console()));
+                    }
+                }
+                Err(_) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(format!("the builder box did not start: {}", console()));
+                }
+            }
+        }
+        let fed = feed(&mut stream);
+        let built = loop {
+            match rx.recv_timeout(Duration::from_millis(500)) {
+                Ok(v) if v["event"] == "built" => break Ok(v),
+                Ok(_) => {}
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    if let Ok(Some(_)) = child.try_wait() {
+                        break Err(format!("the builder box stopped: {}", console()));
+                    }
+                }
+                Err(_) => break Err(format!("lost the builder box: {}", console())),
+            }
+        };
+        // it writes everything out and turns itself off
+        let t = Instant::now();
+        while t.elapsed() < Duration::from_secs(60) {
+            if let Ok(Some(_)) = child.try_wait() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+        let built = built?;
+        if built["ok"] != json!(true) {
+            return Err(format!("could not make the image disk: {}", built["error"].as_str().unwrap_or("unknown error")));
+        }
+        fed?;
+        Ok(built)
+    })();
+    rundir_done(&rd);
+    res
 }
 
 pub fn summary(req: &Value) -> String {
@@ -495,36 +813,27 @@ impl BoxVm {
         let qemu = find_qemu(o)?;
         let rd = rundir(o.name.as_deref())?;
         write_policy(o, &rd)?;
+        let d = match disks(o, &rd) {
+            Ok(d) => d,
+            Err(e) => {
+                rundir_done(&rd);
+                return Err(e);
+            }
+        };
         let sock = rd.join("agent.sock");
         let mode = if o.name.is_some() { "box" } else { "agent" };
-        let mut args = base_args(o, &qemu, &k, &i, &append_line(o, mode));
+        let (mut args, accel) = base_args(o, &qemu, &k, &i, &append_line(o, mode, d.extra_ca));
         if o.name.is_some() {
             // a console you can attach to later with `nakedbox sh NAME`
             args.extend(["-chardev".into(), format!("socket,id=con,path={},server=on,wait=off", rd.join("con.sock").display()), "-serial".into(), "chardev:con".into()]);
         } else {
             args.extend(["-serial".into(), format!("file:{}", rd.join("console.log").display())]);
         }
-        args.extend([
-            "-chardev".into(),
-            format!("socket,id=agent,path={},server=on,wait=on", sock.display()),
-            "-serial".into(),
-            "chardev:agent".into(),
-        ]);
+        args.extend(agent_args(&sock));
         args.extend(net_args(o, &rd));
         args.extend(["-monitor".into(), format!("unix:{},server=on,wait=off", rd.join("mon.sock").display())]);
-        let mut temp_disk = None;
-        if o.disk_mb > 0 {
-            let p = match &o.disk_path {
-                Some(p) => p.clone(),
-                None => {
-                    let p = rd.join("disk.img");
-                    temp_disk = Some(p.clone());
-                    p
-                }
-            };
-            ensure_disk(&p, o.disk_mb)?;
-            args.extend(disk_args(&p));
-        }
+        args.extend(d.args);
+        let temp_disk = d.temp;
         if o.verbose {
             eprintln!("nakedbox: {qemu} {}", args.join(" "));
         }
@@ -549,6 +858,9 @@ impl BoxVm {
             let mut err = String::new();
             if let Some(mut e) = child.stderr.take() {
                 let _ = e.read_to_string(&mut err);
+            }
+            if let Some(t) = &temp_disk {
+                let _ = fs::remove_file(t);
             }
             rundir_done(&rd);
             return Err(format!("QEMU did not start: {}", err.trim()));
@@ -592,6 +904,9 @@ impl BoxVm {
                     if t0.elapsed() > Duration::from_secs(120) {
                         let _ = child.kill();
                         let _ = child.wait();
+                        if let Some(t) = &temp_disk {
+                            let _ = fs::remove_file(t);
+                        }
                         rundir_done(&rd);
                         return Err("the box did not start within 120 seconds".into());
                     }
@@ -600,6 +915,9 @@ impl BoxVm {
                         if let Some(mut e) = child.stderr.take() {
                             let _ = e.read_to_string(&mut err);
                         }
+                        if let Some(t) = &temp_disk {
+                            let _ = fs::remove_file(t);
+                        }
                         rundir_done(&rd);
                         return Err(format!("the box stopped while starting: {}", err.trim()));
                     }
@@ -607,12 +925,14 @@ impl BoxVm {
                 Err(_) => {
                     let _ = child.kill();
                     let _ = child.wait();
+                    if let Some(t) = &temp_disk {
+                        let _ = fs::remove_file(t);
+                    }
                     rundir_done(&rd);
                     return Err("lost the box while starting".into());
                 }
             }
         };
-        let (_, accel) = accel();
         let qemu_pid = child.id();
         Ok(BoxVm {
             child: Mutex::new(child),
@@ -631,6 +951,7 @@ impl BoxVm {
             rundir: rd,
             opts: o.clone(),
             temp_disk,
+            image: d.image,
         })
     }
 

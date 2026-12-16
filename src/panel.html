@@ -224,7 +224,7 @@ if (!TOKEN) {
 }
 
 const els = {};
-const make = { count: 1, cpus: 1, mem: 256, disk: 2048, net: true, name: "" };
+const make = { count: 1, cpus: 1, mem: 256, disk: 2048, net: true, name: "", image: "" };
 let state = null;
 let filter = "all";
 const hist = new Map();   // name -> cpu% samples
@@ -235,6 +235,7 @@ function seg(options, get, set) {
   const draw = () => box.querySelectorAll("button").forEach((b, i) => b.classList.toggle("on", options[i][0] === get()));
   options.forEach(([v, label]) => box.append(h("button", { text: label, onclick: () => { set(v); draw(); } })));
   draw();
+  box.draw = draw;
   return box;
 }
 
@@ -265,11 +266,23 @@ function buildPage() {
   countIn.addEventListener("blur", () => setCount(parseInt(countIn.value, 10)));
   const nameIn = h("input", { class: "text", placeholder: "box", maxlength: "26", spellcheck: "false", "aria-label": "name" });
   nameIn.addEventListener("input", () => { make.name = nameIn.value.trim().toLowerCase(); });
+  // an image: a whole Linux system (python, node, apt) instead of the tiny one
+  els.images = h("datalist", { id: "nb-images" });
+  const imageIn = h("input", { class: "text", placeholder: "tiny (or python:3.12-slim)", list: "nb-images", spellcheck: "false", "aria-label": "image" });
+  const memSeg = seg([[128, "128 MB"], [256, "256 MB"], [512, "512 MB"], [1024, "1 GB"], [2048, "2 GB"], [3072, "3 GB"]], () => make.mem, v => make.mem = v);
+  const diskSeg = seg([[0, "in memory"], [1024, "1 GB"], [2048, "2 GB"], [10240, "10 GB"], [51200, "50 GB"]], () => make.disk, v => make.disk = v);
+  imageIn.addEventListener("input", () => {
+    make.image = imageIn.value.trim();
+    // a real system wants room: pip and npm need more than the tiny box's defaults
+    if (make.image && make.mem < 1024) { make.mem = 1024; memSeg.draw(); }
+    if (make.image && make.disk < 10240) { make.disk = 10240; diskSeg.draw(); }
+  });
   const net = h("input", { type: "checkbox", checked: true });
   const netText = h("span", { text: "through the door" });
   net.addEventListener("change", () => { make.net = net.checked; netText.textContent = net.checked ? "through the door" : "no network at all"; });
   go.addEventListener("click", () => busy(go, async () => {
-    const r = await api("POST", "/api/new", { count: make.count, cpus: make.cpus, mem_mb: make.mem, disk_mb: make.disk, net: make.net, name: make.name || undefined });
+    if (make.image) toast("Getting " + make.image + " ready (the first time downloads it)…");
+    const r = await api("POST", "/api/new", { count: make.count, cpus: make.cpus, mem_mb: make.mem, disk_mb: make.disk, net: make.net, name: make.name || undefined, image: make.image || undefined });
     toast("Starting " + r.names.length + (r.names.length === 1 ? " box: " : " boxes: ") + r.names.slice(0, 6).join(", ") + (r.names.length > 6 ? "…" : ""));
     refresh();
   }));
@@ -279,14 +292,15 @@ function buildPage() {
       h("div", { class: "field" }, h("label", { text: "How many" }),
         h("div", { class: "stepper" }, h("button", { text: "−", onclick: () => setCount(make.count - 1) }), countIn, h("button", { text: "+", onclick: () => setCount(make.count + 1) }))),
       h("div", { class: "field" }, h("label", { text: "CPUs" }), seg([[1, "1"], [2, "2"], [4, "4"], [8, "8"]], () => make.cpus, v => make.cpus = v)),
-      h("div", { class: "field" }, h("label", { text: "Memory" }), seg([[128, "128 MB"], [256, "256 MB"], [512, "512 MB"], [1024, "1 GB"], [2048, "2 GB"], [3072, "3 GB"]], () => make.mem, v => make.mem = v)),
-      h("div", { class: "field" }, h("label", { text: "Disk" }), seg([[0, "in memory"], [1024, "1 GB"], [2048, "2 GB"], [10240, "10 GB"], [51200, "50 GB"]], () => make.disk, v => make.disk = v))),
+      h("div", { class: "field" }, h("label", { text: "Memory" }), memSeg),
+      h("div", { class: "field" }, h("label", { text: "Disk" }), diskSeg)),
     h("div", { class: "row" },
       h("div", { class: "field" }, h("label", { text: "Name (optional)" }), nameIn),
+      h("div", { class: "field" }, h("label", { text: "Image (optional)" }), imageIn, els.images),
       h("div", { class: "field" }, h("label", { text: "Internet" }), h("label", { class: "toggle" }, net, h("span"), netText)),
       h("div", { class: "spacer" }),
       h("div", { class: "field" }, go)),
-    h("div", { class: "hint" }, "Memory and disk are upper limits: a box only takes what it really uses. A disk keeps the box's ", h("code", { text: "/work" }), " folder across restarts.")));
+    h("div", { class: "hint" }, "Memory and disk are upper limits: a box only takes what it really uses. A disk keeps the box's ", h("code", { text: "/work" }), " folder across restarts. An image such as ", h("code", { text: "python:3.12-slim" }), " or ", h("code", { text: "node:22" }), " gives the box that whole system with its package manager: it is downloaded once and shared by every box made from it.")));
 
   // list
   els.count = h("span", { class: "count" });
@@ -462,7 +476,7 @@ function updateCard(c, b, now) {
   p.badge.title = b.kind === "agent" ? "started by " + (b.client || "an agent") + " through nakedbox mcp" : "";
   const st = { running: "running" + (b.up_s != null ? " · up " + up(b.up_s) : ""), paused: "paused", stopped: "stopped", starting: "starting…", stopping: "stopping…", failed: "could not start" }[b.state] || b.state;
   p.state.textContent = st;
-  p.sizes.textContent = `${b.cpus} CPU${b.cpus === 1 ? "" : "s"} · ${size(b.mem_mb)} memory · ${b.disk_mb ? size(b.disk_mb) + " disk" : "no disk"} · ${b.net === false ? "no network" : "internet on"}${b.root ? " · root allowed" : ""}${b.kind === "agent" && b.client ? " · started by " + b.client.split(" ")[0] : ""}`;
+  p.sizes.textContent = `${b.image ? b.image + " · " : ""}${b.cpus} CPU${b.cpus === 1 ? "" : "s"} · ${size(b.mem_mb)} memory · ${b.disk_mb ? size(b.disk_mb) + " disk" : "no disk"} · ${b.net === false ? "no network" : "internet on"}${b.root ? " · root allowed" : ""}${b.kind === "agent" && b.client ? " · started by " + b.client.split(" ")[0] : ""}`;
   // cpu
   const hs = hist.get(b.name) || [];
   const pct = running ? Math.min(100, (b.cpu_pct || 0) / (b.cpus || 1)) : 0;
@@ -511,6 +525,9 @@ function render() {
     h("span", { class: "chip" }, h("b", { text: mb(host.mem_total_mb) }), " memory"),
     h("span", { class: "chip" + (host.accel === "kvm" || host.accel === "hvf" ? " ok" : " warn") }, h("b", { text: host.accel === "kvm" || host.accel === "hvf" ? "hardware speedup" : "no speedup" })));
   els.version.textContent = "nakedbox " + state.version;
+  // image suggestions: the ones already here first, then the usual ones
+  const sug = [...new Set([...(state.images || []), "python:3.12-slim", "node:22-slim", "ubuntu:24.04", "debian:13"])];
+  if (els.images.dataset.k !== sug.join(" ")) { els.images.dataset.k = sug.join(" "); els.images.replaceChildren(...sug.map(v => h("option", { value: v }))); }
   // overview
   const live = boxes.filter(b => b.state === "running" || b.state === "paused");
   const memUsed = live.reduce((s, b) => s + (b.mem_used_mb || 0), 0);

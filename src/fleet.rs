@@ -103,12 +103,16 @@ pub struct Spec {
     pub allow: Vec<String>,
     pub share: PathBuf,
     pub created: f64,
+    /// the image it works in (as asked for) and the exact one it was made from
+    pub image: Option<String>,
+    pub image_digest: Option<String>,
 }
 
 impl Spec {
     pub fn to_json(&self) -> Value {
         json!({"name": self.name, "cpus": self.cpus, "mem_mb": self.mem, "disk_mb": self.disk_mb, "net": self.net,
-               "root": self.root, "allow": self.allow, "share": self.share, "created": self.created})
+               "root": self.root, "allow": self.allow, "share": self.share, "created": self.created,
+               "image": self.image, "image_digest": self.image_digest})
     }
 
     fn from_json(v: &Value) -> Option<Spec> {
@@ -122,6 +126,8 @@ impl Spec {
             allow: v["allow"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default(),
             share: v["share"].as_str().map(PathBuf::from).unwrap_or_else(crate::image::home),
             created: v["created"].as_f64().unwrap_or(0.0),
+            image: v["image"].as_str().map(String::from),
+            image_digest: v["image_digest"].as_str().map(String::from),
         })
     }
 
@@ -140,6 +146,10 @@ impl Spec {
             root: self.root,
             allow: self.allow.clone(),
             share: self.share.clone(),
+            image: self.image.clone(),
+            image_digest: self.image_digest.clone(),
+            // a box starting in the background has nobody to tell
+            progress: false,
             ..Opts::default()
         }
     }
@@ -147,6 +157,11 @@ impl Spec {
     pub fn sizes(&self) -> String {
         sizes_text(self.cpus, self.mem, self.disk_mb)
     }
+}
+
+/// Named boxes and the image (digest) each was made from.
+pub fn image_users() -> Vec<(String, String)> {
+    registered().into_iter().filter_map(|n| load(&n).ok()).filter_map(|s| s.image_digest.map(|d| (s.name, d))).collect()
 }
 
 pub fn sizes_text(cpus: u32, mem: u32, disk_mb: u64) -> String {
@@ -338,7 +353,8 @@ pub struct Shared {
     pub name: String,
     /// "box" for a named box, "agent" for a box an agent started with nakedbox mcp
     pub kind: &'static str,
-    pub spec: Value,
+    /// sizes, network and image (an agent can change its image with reset)
+    pub spec: Mutex<Value>,
     pub vm: Mutex<Option<Arc<BoxVm>>>,
     pub flight: Mutex<Option<Flight>>,
     pub net: Mutex<NetTail>,
@@ -356,7 +372,7 @@ impl Shared {
         Arc::new(Shared {
             name: name.to_string(),
             kind,
-            spec,
+            spec: Mutex::new(spec),
             vm: Mutex::new(None),
             flight: Mutex::new(None),
             net: Mutex::new(NetTail::default()),
@@ -408,10 +424,11 @@ impl Shared {
         }
         let mut state = self.state.lock().unwrap().clone();
         let r1 = |x: f64| (x * 10.0).round() / 10.0;
+        let spec = self.spec.lock().unwrap().clone();
         let mut v = json!({
             "name": self.name, "kind": self.kind, "pid": std::process::id(),
-            "cpus": self.spec["cpus"], "mem_mb": self.spec["mem_mb"], "disk_mb": self.spec["disk_mb"],
-            "net": self.spec["net"], "root": self.spec["root"], "allow": self.spec["allow"],
+            "cpus": spec["cpus"], "mem_mb": spec["mem_mb"], "disk_mb": spec["disk_mb"],
+            "net": spec["net"], "root": spec["root"], "allow": spec["allow"], "image": spec["image"],
             "cpu_pct": r1(u.cpu_pct), "mem_used_mb": r1(u.mem_mb), "disk_used_mb": r1(u.disk_used_mb),
             "client": self.client.lock().unwrap().clone(),
             "error": self.error.lock().unwrap().clone(),
@@ -427,6 +444,10 @@ impl Shared {
             }
             let a = vm.activity.lock().unwrap().clone();
             v["qemu_pid"] = json!(vm.qemu_pid);
+            if let Some(img) = &vm.image {
+                v["image"] = json!(img.name);
+                v["image_digest"] = json!(img.digest);
+            }
             v["boot_ms"] = json!(vm.boot_ms);
             v["accel"] = json!(vm.accel);
             v["up_s"] = json!(r1(flight::now() - vm.started_at));
@@ -680,6 +701,7 @@ pub fn all_boxes() -> Vec<Value> {
                 out.push(json!({
                     "name": name, "kind": "box", "state": if in_use(&name) { "starting" } else { "stopped" },
                     "cpus": spec.cpus, "mem_mb": spec.mem, "disk_mb": spec.disk_mb, "net": spec.net, "root": spec.root, "allow": spec.allow,
+                    "image": spec.image,
                     "disk_used_mb": (used * 10.0).round() / 10.0, "error": last_log_error(&name).unwrap_or_default(),
                 }));
             }
@@ -741,9 +763,17 @@ extern "C" fn on_signal(_: libc::c_int) {
 
 /// `nakedbox __box NAME`: runs one named box in the background until it is stopped.
 pub fn owner_main(name: &str) -> i32 {
-    let Some(_lock) = try_lock(name) else {
-        log(&format!("nakedbox: box {name} is already running"));
-        return 3;
+    // a box that was just cut off: its previous runner may still be tidying up for a moment
+    let t0 = Instant::now();
+    let _lock = loop {
+        if let Some(l) = try_lock(name) {
+            break l;
+        }
+        if t0.elapsed() > Duration::from_secs(5) {
+            log(&format!("nakedbox: box {name} is already running"));
+            return 3;
+        }
+        std::thread::sleep(Duration::from_millis(50));
     };
     let spec = match load(name) {
         Ok(s) => s,
@@ -950,14 +980,15 @@ pub struct NewBoxes {
     pub root: bool,
     pub allow: Vec<String>,
     pub share: PathBuf,
+    pub image: Option<String>,
 }
 
 pub fn check_sizes(cpus: u32, mem: u32, disk_mb: u64) -> Result<(), String> {
-    if cpus < 1 || cpus > vm::MAX_CPUS {
+    if !(1..=vm::MAX_CPUS).contains(&cpus) {
         return Err(format!("CPUs must be 1 to {}", vm::MAX_CPUS));
     }
     if mem < vm::MEM_RANGE.0 || mem > vm::MEM_RANGE.1 {
-        return Err(format!("memory must be {} MB to {} (each box is a 32-bit computer)", vm::MEM_RANGE.0, fmt_mb(vm::MEM_RANGE.1 as u64)));
+        return Err(format!("memory must be {} MB to {}", vm::MEM_RANGE.0, fmt_mb(vm::MEM_RANGE.1 as u64)));
     }
     if disk_mb != 0 && (disk_mb < vm::DISK_RANGE.0 || disk_mb > vm::DISK_RANGE.1) {
         return Err(format!("disk must be {} MB to {}, or 0 to keep files in memory", vm::DISK_RANGE.0, fmt_mb(vm::DISK_RANGE.1)));
@@ -1002,6 +1033,15 @@ pub fn create(req: &NewBoxes) -> Result<Vec<String>, String> {
     }
     let names = pick_names(req.prefix.as_deref(), req.count)?;
     let share = req.share.canonicalize().unwrap_or_else(|_| req.share.clone());
+    // the image is fixed when a box is made: a newer python:3.12 later does not change it
+    let (image, image_digest) = match &req.image {
+        Some(name) => {
+            let o = Opts { image: Some(name.clone()), progress: true, ..Opts::default() };
+            let b = crate::images::base_for(&o)?;
+            (Some(b.name), Some(b.digest))
+        }
+        None => (None, None),
+    };
     for n in &names {
         save(&Spec {
             name: n.clone(),
@@ -1013,6 +1053,8 @@ pub fn create(req: &NewBoxes) -> Result<Vec<String>, String> {
             allow: req.allow.clone(),
             share: share.clone(),
             created: flight::now(),
+            image: image.clone(),
+            image_digest: image_digest.clone(),
         })?;
     }
     Ok(names)
@@ -1192,7 +1234,10 @@ pub fn ls(as_json: bool) -> i32 {
         print_host(&host, &boxes);
         return 0;
     }
-    println!("{}{}{}{}{}{}{}", pad("NAME", 16), pad("STATE", 9), pad("CPU", 13), pad("MEMORY", 19), pad("DISK", 20), pad("STEPS", 6), "LAST");
+    // an IMAGE column only once some box is made from an image
+    let iw = boxes.iter().filter_map(|b| b["image"].as_str()).map(|i| i.chars().count() + 2).max().map(|w| w.clamp(7, 30)).unwrap_or(0);
+    let img = |t: &str| if iw == 0 { String::new() } else { pad(&cut(t, iw - 2), iw) };
+    println!("{}{}{}{}{}{}{}LAST", pad("NAME", 16), pad("STATE", 9), img("IMAGE"), pad("CPU", 13), pad("MEMORY", 19), pad("DISK", 20), pad("STEPS", 6));
     for b in &boxes {
         let name = b["name"].as_str().unwrap_or("?");
         let state = b["state"].as_str().unwrap_or("?");
@@ -1220,7 +1265,7 @@ pub fn ls(as_json: bool) -> i32 {
         } else if let Some(e) = b["error"].as_str().filter(|e| !e.is_empty()) {
             last = format!("last start failed: {}", cut(e, 60));
         }
-        println!("{}{}{}{}{}{}{}", pad(name, 16), pad(shown_state, 9), pad(&cpu, 13), pad(&memt, 19), pad(&diskt, 20), pad(&steps, 6), last);
+        println!("{}{}{}{}{}{}{}{}", pad(name, 16), pad(shown_state, 9), img(b["image"].as_str().unwrap_or("tiny")), pad(&cpu, 13), pad(&memt, 19), pad(&diskt, 20), pad(&steps, 6), last);
     }
     print_host(&host, &boxes);
     0
@@ -1296,6 +1341,7 @@ pub fn cmd_new(o: &Opts, a: &NewArgs) -> i32 {
         root: o.root,
         allow: o.allow.clone(),
         share: o.share.clone(),
+        image: o.image.clone(),
     };
     let names = match create(&req) {
         Ok(n) => n,
@@ -1305,7 +1351,10 @@ pub fn cmd_new(o: &Opts, a: &NewArgs) -> i32 {
         }
     };
     let n = names.len();
-    let sizes = sizes_text(o.cpus, o.mem, disk);
+    let mut sizes = sizes_text(o.cpus, o.mem, disk);
+    if let Some(i) = &o.image {
+        sizes = format!("{i}, {sizes}");
+    }
     let (total, _) = host_mem_mb();
     if (o.mem as f64) * (n as f64) > total * 0.9 && total > 0.0 {
         eprintln!(
@@ -1572,10 +1621,12 @@ mod tests {
     fn sizes() {
         assert!(check_sizes(1, 256, 0).is_ok());
         assert!(check_sizes(8, 3072, 1 << 20).is_ok());
+        // 64-bit boxes: up to 32 CPUs and 64 GB
+        assert!(check_sizes(32, 65536, 16 << 10).is_ok());
         assert!(check_sizes(0, 256, 0).is_err());
-        assert!(check_sizes(9, 256, 0).is_err());
+        assert!(check_sizes(33, 256, 0).is_err());
         assert!(check_sizes(1, 32, 0).is_err());
-        assert!(check_sizes(1, 4096, 0).is_err());
+        assert!(check_sizes(1, 65537, 0).is_err());
         assert!(check_sizes(1, 256, 8).is_err());
         assert_eq!(sizes_text(2, 1024, 10240), "2 CPUs, 1 GB memory, 10 GB disk");
         assert_eq!(sizes_text(1, 256, 0), "1 CPU, 256 MB memory, files in memory");

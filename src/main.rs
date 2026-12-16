@@ -1,10 +1,14 @@
 //! nakedbox: a tiny computer for AI agents.
 
 mod bench;
+mod flatten;
 mod fleet;
 mod flight;
+mod http;
 mod image;
+mod images;
 mod mcp;
+mod oci;
 mod panel;
 mod proxy;
 mod vm;
@@ -80,20 +84,31 @@ fn help() {
     print!(
         "nakedbox {VERSION}: tiny computers for AI agents.
 
-Each box is a whole Linux computer that boots in about a second: a shell, 270
-tools and nakedeye (a browser that strips hidden prompt-injection text). You
-choose its CPUs, memory and disk. Agents get undo for every step, checkpoints
-and rewind, and a flight recorder on YOUR computer. A box can reach the
-internet but never your computer, your home network or the other boxes.
+Each box is a whole 64-bit Linux computer that boots in about a second. Plain
+boxes have a shell, 270 tools and nakedeye (a browser that strips hidden
+prompt-injection text). Image boxes run any Docker image (python, node,
+ubuntu ...) without Docker: pip, npm, uv and apt just work. Agents get undo for
+every step, checkpoints and rewind, and a flight recorder on YOUR computer. A
+box can reach the internet but never your computer, your home network or the
+other boxes.
 
 ONE BOX, RIGHT NOW
   nakedbox                 open a throwaway box and get its shell (exit leaves)
+  nakedbox --image python:3.12          the same, inside the python:3.12 image
   nakedbox run '<cmd>'     start a throwaway box, run one command, print it
+  nakedbox run --image node:22 'npm i left-pad && node -e ...'
   nakedbox mcp             MCP server: give Claude Code, Cursor, Codex... a box
+  nakedbox mcp --image python:3.12      ... a box with Python, pip, git and gcc
+
+IMAGES (pulled once, then shared read-only by every box made from them)
+  nakedbox pull IMAGE...   get or update an image (Docker Hub, ghcr.io, quay.io ...)
+  nakedbox images          the images here and the boxes made from each
+  nakedbox rmi IMAGE...    remove images
 
 YOUR OWN BOXES (they keep running in the background and keep their files)
   nakedbox new [NAME]      make a box and start it
       --cpus N --mem SIZE --disk SIZE   e.g. --cpus 2 --mem 1G --disk 20G
+      --image IMAGE        work inside an image (python:3.12, node:22 ...)
       --count N            make N boxes at once (NAME-1, NAME-2, ...)
   nakedbox ls              every box: what it is doing and what it uses
   nakedbox panel           live control panel in your browser
@@ -112,21 +127,24 @@ ALSO
   nakedbox doctor          check this computer can run boxes
 
 OPTIONS
-  --cpus N                 CPUs for the box (1 to 8, default 1)
-  --mem SIZE               memory (64M to 3G, default 256M)
-  --disk SIZE              its own disk, sparse (default: in memory for
-                           throwaway boxes, 2G for boxes you make)
+  --image IMAGE            a Docker image to work in, pulled on first use
+  --cpus N                 CPUs for the box (1 to 32; default 1, 2 with an image)
+  --mem SIZE               memory (64M to 64G; default 256M, 1G with an image)
+  --disk SIZE              its own disk, sparse (default: in memory for plain
+                           throwaway boxes, 16G with an image, 2G for boxes you make)
   --no-net                 no network at all
   --allow HOST[:PORT]      let the box reach this blocked host (e.g. localhost:3000)
-  --root                   let the agent run commands as root inside the box
+  --root                   let the agent run commands as root (image boxes: the
+                           image's own user, root unless the image says otherwise)
   --share DIR              folder for copy_in/copy_out (default: where you start it)
 
 HOOK IT UP
-  claude mcp add nakedbox -- nakedbox mcp
-  (Cursor, Windsurf, Codex...: command \"nakedbox\", args [\"mcp\"])
+  claude mcp add nakedbox -- nakedbox mcp --image python:3.12
+  (Cursor, Windsurf, Codex...: command \"nakedbox\", args [\"mcp\", \"--image\", \"python:3.12\"])
 
-Needs QEMU (sudo apt install qemu-system-x86, or brew install qemu).
-"
+Needs QEMU (sudo apt install {}, or brew install qemu).
+",
+        if cfg!(target_arch = "x86_64") { "qemu-system-x86" } else { "qemu-system-arm" }
     );
 }
 
@@ -258,6 +276,7 @@ fn main() {
     let mut max = 50u32;
     let mut open = true;
     let mut as_json = false;
+    let mut force = false;
     let mut i = 0;
     while i < args.len() {
         let a = &args[i];
@@ -303,6 +322,9 @@ fn main() {
             "--no-open" => open = false,
             "--json" => as_json = true,
             "--root" => o.root = true,
+            "--image" | "-i" => o.image = Some(val()),
+            "--force" | "-f" => force = true,
+            "--quiet" | "-q" => o.progress = false,
             "--share" => o.share = PathBuf::from(val()),
             "--qemu" => o.qemu = Some(val()),
             "--timeout" => timeout = val().parse().unwrap_or(600.0),
@@ -322,6 +344,18 @@ fn main() {
     }
     let cmd = pos.first().cloned().unwrap_or_default();
     let rest: Vec<String> = pos.iter().skip(1).cloned().collect();
+    if let Some(img) = &o.image {
+        if let Err(e) = oci::Ref::parse(img) {
+            eprintln!("nakedbox: {e}");
+            std::process::exit(2);
+        }
+        if on_box.is_some() {
+            eprintln!("nakedbox: --image is for new boxes; box {} already has its own", on_box.as_deref().unwrap_or(""));
+            std::process::exit(2);
+        }
+    }
+    // an image box gets more room unless sizes were given
+    o.image_defaults();
     // sizes for a box made right now (a named box checks them when it is made)
     if matches!(cmd.as_str(), "" | "shell" | "run" | "mcp" | "doctor" | "bench") && on_box.is_none() {
         if let Err(e) = fleet::check_sizes(o.cpus, o.mem, o.disk_mb) {
@@ -382,6 +416,9 @@ fn main() {
         "replay" => flight::replay(rest.first().map(|s| s.as_str())),
         "flights" => flight::list(),
         "doctor" => doctor(&o),
+        "images" => images::cmd_images(as_json),
+        "pull" => images::cmd_pull(&rest, &o),
+        "rmi" => images::cmd_rmi(&rest, force),
         other => {
             eprintln!("nakedbox: unknown command {other}. Try nakedbox --help");
             2
@@ -403,7 +440,7 @@ mod tests {
     #[test]
     fn built_in_box_unpacks() {
         let (k, i) = super::image::ensure().unwrap();
-        assert!(std::fs::metadata(k).unwrap().len() > 500_000);
+        assert!(std::fs::metadata(k).unwrap().len() > 1_000_000);
         let cpio = std::fs::read(i).unwrap();
         assert!(cpio.starts_with(b"070701"), "initramfs is a newc cpio archive");
     }

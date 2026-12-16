@@ -1,6 +1,19 @@
 #!/bin/sh
 cat /etc/motd
 printf ' booted in %s s · network: %s\n' "$(cut -d' ' -f1 /proc/uptime)" "$(cat /run/net)"
+if [ -e /run/nb/kind ]; then
+  # an image box: your shell is inside the image, where the agent works
+  img=$(sed -n 's/.*"name": *"\([^"]*\)".*/\1/p' /nb/base/nb.json 2>/dev/null | head -1)
+  echo " box $(hostname) · image ${img:-?} · $(grep -c ^processor /proc/cpuinfo) CPU · $(($(sed -n 's/MemTotal: *//p' /proc/meminfo | cut -d' ' -f1) / 1024)) MB · changes on its $(cat /run/disk)"
+  case " $(cat /proc/cmdline) " in
+    *" nb.mode=box "*) echo ' you are root in the image; press Ctrl-] to leave (the box keeps running)';;
+    *) echo ' you are root in the image; type exit to leave';;
+  esac
+  echo
+  /sbin/nakedboxd --console
+  [ "$1" = poweroff ] && reboot -f
+  exit 0
+fi
 case " $(cat /proc/cmdline) " in
   *" nb.mode=tab "*) echo ' try: ls /  ·  ps  ·  nakedeye http://127.0.0.1:8080/ (once the demo runs)';;
   *" nb.mode=box "*) echo " box $(hostname) · $(grep -c ^processor /proc/cpuinfo) CPU · $(($(sed -n 's/MemTotal: *//p' /proc/meminfo | cut -d' ' -f1) / 1024)) MB · /work on its $(cat /run/disk)"; echo ' you are root here; agents work as agent in /work'; echo ' press Ctrl-] to leave (the box keeps running)';;

@@ -1,19 +1,36 @@
-//! The box itself (a Linux kernel and its whole disk) lives inside this program.
+//! The box itself (a 64-bit Linux kernel and its whole first disk) lives inside this program,
+//! built for the kind of computer this program runs on: Intel/AMD (x86_64) or ARM (aarch64,
+//! Apple silicon Macs too).
 
 use std::fs;
 use std::io::Write;
 use std::path::PathBuf;
 
-pub static KERNEL: &[u8] = include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/image/bzImage"));
-pub static INITRD_GZ: &[u8] = include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/image/initramfs.cpio.gz"));
+#[cfg(target_arch = "x86_64")]
+mod built_in {
+    pub static KERNEL: &[u8] = include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/image/x86_64/kernel"));
+    pub static INITRD_GZ: &[u8] = include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/image/x86_64/initramfs.cpio.gz"));
+}
+#[cfg(target_arch = "aarch64")]
+mod built_in {
+    pub static KERNEL: &[u8] = include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/image/aarch64/kernel"));
+    pub static INITRD_GZ: &[u8] = include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/image/aarch64/initramfs.cpio.gz"));
+}
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+compile_error!("nakedbox runs on x86_64 and aarch64 computers");
+
+pub use built_in::{INITRD_GZ, KERNEL};
+
+/// The box's kind of computer, as Linux and OCI images name it.
+pub const ARCH: &str = if cfg!(target_arch = "x86_64") { "x86_64" } else { "aarch64" };
+/// The same, as registries name it in image indexes.
+pub const OCI_ARCH: &str = if cfg!(target_arch = "x86_64") { "amd64" } else { "arm64" };
 
 fn fnv(data: &[u8]) -> u64 {
     let mut h: u64 = 0xcbf29ce484222325;
-    for chunk in data.chunks(8) {
-        for &b in chunk {
-            h ^= b as u64;
-            h = h.wrapping_mul(0x100000001b3);
-        }
+    for &b in data {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x100000001b3);
     }
     h
 }
@@ -29,24 +46,26 @@ pub fn cache_dir() -> PathBuf {
     home().join(".cache").join("nakedbox")
 }
 
-/// Write the kernel and disk to the cache folder once, and return their paths.
+/// Write the kernel and disk to the cache folder once (unpacked, so a box starts without
+/// unpacking anything), and return their paths.
 pub fn ensure() -> Result<(PathBuf, PathBuf), String> {
-    let tag = format!("{}-{:08x}", env!("CARGO_PKG_VERSION"), (fnv(KERNEL) ^ fnv(INITRD_GZ).rotate_left(17)) as u32);
+    let tag = format!("{}-{ARCH}-{:08x}", env!("CARGO_PKG_VERSION"), (fnv(KERNEL) ^ fnv(INITRD_GZ).rotate_left(17)) as u32);
     let dir = cache_dir().join(tag);
     fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
-    let k = dir.join("bzImage");
+    let k = dir.join("kernel");
     let i = dir.join("initramfs.cpio");
-    let isize = u32::from_le_bytes(INITRD_GZ[INITRD_GZ.len() - 4..].try_into().unwrap()) as u64;
-    for (p, gz) in [(&k, false), (&i, true)] {
-        let want = if gz { isize } else { KERNEL.len() as u64 };
+    // an ARM kernel comes gzipped (an x86 one unpacks itself)
+    let kgz = KERNEL.starts_with(&[0x1f, 0x8b]);
+    for (p, src, gz) in [(&k, KERNEL, kgz), (&i, INITRD_GZ, true)] {
+        let want = if gz { gz_size(src) } else { src.len() as u64 };
         let ok = fs::metadata(p).map(|m| m.len() == want).unwrap_or(false);
         if !ok {
             let owned;
             let data: &[u8] = if gz {
-                owned = gunzip(INITRD_GZ)?;
+                owned = gunzip(src)?;
                 &owned
             } else {
-                KERNEL
+                src
             };
             let tmp = p.with_extension(format!("tmp{}", std::process::id()));
             let mut f = fs::File::create(&tmp).map_err(|e| format!("cannot write {}: {e}", tmp.display()))?;
@@ -58,27 +77,14 @@ pub fn ensure() -> Result<(PathBuf, PathBuf), String> {
     Ok((k, i))
 }
 
-/// Unpack the box's disk (a gzip file) once.
+/// The unpacked size a gzip file says it has (its last 4 bytes).
+fn gz_size(d: &[u8]) -> u64 {
+    u32::from_le_bytes(d[d.len() - 4..].try_into().unwrap()) as u64
+}
+
+/// Unpack a built-in gzip file.
 fn gunzip(d: &[u8]) -> Result<Vec<u8>, String> {
-    if d.len() < 18 || d[0] != 0x1f || d[1] != 0x8b || d[2] != 8 {
-        return Err("the built-in disk is damaged".into());
-    }
-    let flags = d[3];
-    let mut i = 10;
-    if flags & 4 != 0 {
-        let n = u16::from_le_bytes([d[i], d[i + 1]]) as usize;
-        i += 2 + n;
-    }
-    for bit in [8u8, 16] {
-        if flags & bit != 0 {
-            while i < d.len() && d[i] != 0 {
-                i += 1;
-            }
-            i += 1;
-        }
-    }
-    if flags & 2 != 0 {
-        i += 2;
-    }
-    miniz_oxide::inflate::decompress_to_vec(&d[i..d.len() - 8]).map_err(|e| format!("cannot unpack the built-in disk: {e:?}"))
+    let mut out = Vec::with_capacity(gz_size(d) as usize);
+    std::io::Read::read_to_end(&mut flate2::read::GzDecoder::new(d), &mut out).map_err(|e| format!("cannot unpack the built-in box: {e}"))?;
+    Ok(out)
 }

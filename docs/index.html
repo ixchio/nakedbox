@@ -81,8 +81,8 @@ footer a{color:inherit}
    <span class="readout"><span class="dot" id="dot"></span><span id="state">Loading the box…</span></span>
    <span id="sub">kernel 2.0 MB · disk 2.3 MB · nothing to install</span>
   </div>
-  <h1>nakedbox: a whole computer for your AI agent, in one 6 MB file</h1>
-  <p class="lede">A real Linux machine with a shell, 270 tools and a shielded browser. Every step the agent takes is recorded and can be undone. <b>This one is booting inside your browser tab right now.</b></p>
+  <h1>nakedbox: a whole computer for your AI agent, in one 7 MB file</h1>
+  <p class="lede">A real Linux machine with a shell, 270 tools and a shielded browser, or any Docker image for Python, Node and pip, without Docker. Every step the agent takes is recorded and can be undone, installs too. <b>A tiny one is booting inside your browser tab right now.</b></p>
   <div class="deck">
    <div class="screen">
     <div class="bar"><span>root@nakedbox · your console</span><span id="clock">0.0 s</span></div>
@@ -117,10 +117,11 @@ footer a{color:inherit}
  <div class="wrap cols">
   <div>
    <h2>Put it on your computer</h2>
-   <p class="note">One file for Linux and macOS. It needs QEMU (<code>sudo apt install qemu-system-x86</code> or <code>brew install qemu</code>).</p>
+   <p class="note">One file for Linux and macOS. It needs QEMU (<code>sudo apt install qemu-system-x86</code>, on ARM Linux <code>qemu-system-arm</code>, or <code>brew install qemu</code>).</p>
    <pre class="code"><button class="cp" data-c="nakedbox">Copy</button>nakedbox                 # a box with a shell, in about a second</pre>
+   <pre class="code"><button class="cp" data-c="nakedbox --image python:3.12">Copy</button>nakedbox --image python:3.12   # Python, pip and git, no Docker needed</pre>
    <pre class="code"><button class="cp" data-c="nakedbox run 'uname -a; ls /'">Copy</button>nakedbox run 'uname -a; ls /'</pre>
-   <pre class="code"><button class="cp" data-c="claude mcp add nakedbox -- nakedbox mcp">Copy</button>claude mcp add nakedbox -- nakedbox mcp</pre>
+   <pre class="code"><button class="cp" data-c="claude mcp add nakedbox -- nakedbox mcp --image python:3.12">Copy</button>claude mcp add nakedbox -- nakedbox mcp --image python:3.12</pre>
    <pre class="code"><button class="cp" data-c="nakedbox replay">Copy</button>nakedbox replay          # what did my agent do?</pre>
    <p class="note">Want more than one? Pick the size of each box, make as many as you like, and watch them all on one screen.</p>
    <pre class="code"><button class="cp" data-c="nakedbox new agent --count 4 --cpus 1 --mem 256M --disk 2G">Copy</button>nakedbox new agent --count 4 --cpus 1 --mem 256M --disk 2G</pre>

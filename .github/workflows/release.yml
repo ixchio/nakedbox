@@ -6,9 +6,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Version tag to create, like v0.2.0"
+        description: "Version tag to create, like v0.3.0"
         required: true
-        default: "v0.2.0"
+        default: "v0.3.0"
 
 permissions:
   contents: write
@@ -35,7 +35,7 @@ jobs:
           git checkout -q FETCH_HEAD
       - run: rustup target add ${{ matrix.target }}
       - if: contains(matrix.target, 'musl')
-        run: sudo apt-get update && sudo apt-get install -y musl-tools qemu-system-x86
+        run: sudo apt-get update && sudo apt-get install -y musl-tools ${{ contains(matrix.target, 'aarch64') && 'qemu-system-arm' || 'qemu-system-x86' }}
       - name: build
         shell: bash
         env:
@@ -55,6 +55,8 @@ jobs:
           ./out/${{ matrix.name }} doctor
           ./out/${{ matrix.name }} run 'echo box ok; uname -m' | tee smoke.txt
           grep -q "box ok" smoke.txt
+          ./out/${{ matrix.name }} run --image python:3.12-slim 'pip install -q six && python3 -c "import six; print(\"image ok\", six.__version__)"' | tee image.txt
+          grep -q "image ok" image.txt
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.name }}
@@ -73,15 +75,15 @@ jobs:
       - name: release notes
         run: |
           {
-            echo "Tiny computers for AI agents: a whole Linux box with a shell, 270 tools and the nakedeye browser, in one 6 MB file. Boots in about a second. Undo every step, rewind, and a network door that keeps agents off your computer."
+            echo "Tiny computers for AI agents, now with Python, Node and pip: a box can run any Docker image (python, node, ubuntu ...) without Docker, and pip, npm, uv, apt and git just work through the nakedbox door. Undo and rewind take back installs too."
             echo
-            echo "Choose each box's CPUs, memory and disk, make many with one command (\`nakedbox new agent --count 10\`), watch and control them all in \`nakedbox panel\`, and ask \`nakedbox bench\` how many your computer really runs at once."
+            echo "Boxes are 64-bit Linux now, the same kind as your computer (Intel/AMD or ARM), with up to 32 CPUs and 64 GB each."
             echo
             echo "**Install (macOS / Linux):** \`curl -fsSL https://raw.githubusercontent.com/${{ github.repository }}/main/install.sh | sh\`"
             echo
-            echo "**Give it to Claude Code:** \`claude mcp add nakedbox -- nakedbox mcp\`"
+            echo "**Give it to Claude Code:** \`claude mcp add nakedbox -- nakedbox mcp --image python:3.12\`"
             echo
-            echo "Needs QEMU: \`sudo apt install qemu-system-x86\` or \`brew install qemu\`."
+            echo "Needs QEMU: \`sudo apt install qemu-system-x86\` (ARM Linux: \`qemu-system-arm\`) or \`brew install qemu\`."
             echo
             echo "| File | Size |"
             echo "|---|---:|"

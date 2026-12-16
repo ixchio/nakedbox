@@ -1,6 +1,6 @@
 [package]
 name = "nakedboxd"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 description = "The brain inside nakedbox: runs commands, files, checkpoints, rewind and the browser for an AI agent"
 license = "MIT"
@@ -9,6 +9,7 @@ license = "MIT"
 serde_json = "1"
 libc = "0.2"
 similar = { version = "2", default-features = false, features = ["text"] }
+xxhash-rust = { version = "0.8.21", features = ["xxh3"] }
 
 [profile.release]
 opt-level = "z"
@@ -16,3 +17,7 @@ lto = true
 codegen-units = 1
 panic = "abort"
 strip = true
+
+# checkpoint copies are hashed as they are made: keep the hash fast even in a small build
+[profile.release.package.xxhash-rust]
+opt-level = 3

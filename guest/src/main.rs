@@ -1,20 +1,31 @@
 //! nakedboxd: the brain inside nakedbox.
 //!
-//! It speaks JSON lines over a serial port with the nakedbox host (a terminal
-//! on your computer, or a browser tab). Every request is one line:
+//! It speaks JSON lines with the nakedbox host (a terminal on your computer, or a browser tab)
+//! over a virtio port (or a second serial port in the tab). Every request is one line:
 //!   {"id":1,"op":"run","cmd":"ls -la"}
 //! and every answer is one line with the same id.
 //!
-//! Every step that can change files is wrapped in a checkpoint, so any step can
-//! be undone, and each answer says exactly which files the step changed.
+//! Every step that can change files is wrapped in a checkpoint, so any step can be undone,
+//! and each answer says exactly which files the step changed.
+//!
+//! A box is either plain (BusyBox, nakedeye and the agent's own files) or made from an image
+//! (python:3.12, node:22, ubuntu ...): then the agent works inside the image, which is shared
+//! read-only by every box made from it, with the box's own changes on top.
+
+mod ns;
+mod snap;
+mod unpack;
 
 use serde_json::{json, Value};
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use snap::{Changes, Layout, Snaps, Tree, KEEP_STEPS};
+use std::collections::VecDeque;
+use std::ffi::CString;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read, Write};
-use std::os::unix::fs::{lchown, symlink, MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::io::AsRawFd;
 use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
@@ -23,431 +34,19 @@ use std::time::{Duration, Instant};
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const AGENT_UID: u32 = 1000;
 const AGENT_GID: u32 = 1000;
-/// Files bigger than this are watched (size and time) but their bytes are not kept.
-const BIG: u64 = 8 << 20;
-/// Most bytes of file contents kept for all checkpoints together.
+/// Most bytes of file contents kept in memory for all checkpoints together (plain box).
 const STORE_CAP: usize = 160 << 20;
-/// Automatic step checkpoints kept for undo.
-const KEEP_STEPS: usize = 100;
 /// Bytes kept from the start and from the end of each output stream.
 const OUT_HALF: usize = 64 << 10;
 const PATH_ENV: &str = "/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin";
-const SKIP: &[&str] = &["/proc", "/sys", "/dev"];
-const DIFF_CAP: usize = 48 << 10;
-
-// ---------------------------------------------------------------- snapshots
-
-#[derive(Clone, PartialEq, Debug)]
-enum Kind {
-    Dir,
-    File { hash: u64, size: u64, kept: bool },
-    Link(String),
-    Other,
-}
-
-#[derive(Clone, Debug)]
-struct Ent {
-    kind: Kind,
-    mode: u32,
-    uid: u32,
-    gid: u32,
-    ino: u64,
-    mt: (i64, i64),
-    ct: (i64, i64),
-}
-
-type Tree = BTreeMap<String, Ent>;
-
-struct Snap {
-    name: String,
-    /// automatic checkpoint taken before step `step`
-    step: u64,
-    tree: Arc<Tree>,
-    ticks: u64,
-    note: String,
-}
-
-struct Snaps {
-    blobs: HashMap<u64, Arc<Vec<u8>>>,
-    /// bytes held in `blobs`
-    used: usize,
-    /// soft limit for kept copies (old automatic checkpoints are dropped above it)
-    cap: usize,
-    /// when the agent is not root, files it cannot change are not copied
-    skip_base: bool,
-    list: Vec<Snap>,
-    cache: Option<Arc<Tree>>,
-    /// the second in which the look that filled `cache` began (a little early, to be safe)
-    cache_at: i64,
-    last_post: Option<Arc<Tree>>,
-    step: u64,
-    undo_base: Option<u64>,
-}
-
-fn fnv(data: &[u8]) -> u64 {
-    // FNV-1a, 8 bytes at a time would be faster but this is plenty for a tiny box.
-    let mut h: u64 = 0xcbf29ce484222325;
-    for &b in data {
-        h ^= b as u64;
-        h = h.wrapping_mul(0x100000001b3);
-    }
-    h
-}
-
-impl Snaps {
-    fn new(cap: usize, skip_base: bool) -> Self {
-        Snaps { blobs: HashMap::new(), used: 0, cap, skip_base, list: vec![], cache: None, cache_at: i64::MIN, last_post: None, step: 0, undo_base: None }
-    }
-
-    fn walk(&mut self) -> Arc<Tree> {
-        let mut t = Tree::new();
-        let prev = self.cache.clone();
-        let began = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0);
-        let trust = self.cache_at;
-        self.walk_dir("/", &mut t, prev.as_deref(), trust);
-        let t = Arc::new(t);
-        self.cache = Some(t.clone());
-        self.cache_at = (began - 0.05).floor() as i64;
-        t
-    }
-
-    /// `trust`: a file whose time stamps are older than this second is unchanged if its stamps
-    /// are. A newer one is read again: a disk keeps time stamps to the second (memory to a few
-    /// milliseconds), so two quick writes in a row can leave the very same stamp.
-    fn walk_dir(&mut self, dir: &str, t: &mut Tree, prev: Option<&Tree>, trust: i64) {
-        let Ok(rd) = fs::read_dir(dir) else { return };
-        let names: Vec<_> = rd.filter_map(|e| e.ok()).map(|e| e.file_name()).collect();
-        for name in names {
-            let Some(name) = name.to_str() else { continue };
-            let path = if dir == "/" { format!("/{name}") } else { format!("{dir}/{name}") };
-            if SKIP.contains(&path.as_str()) {
-                continue;
-            }
-            let Ok(md) = fs::symlink_metadata(&path) else { continue };
-            let ft = md.file_type();
-            let mut e = Ent {
-                kind: Kind::Other,
-                mode: md.mode() & 0o7777,
-                uid: md.uid(),
-                gid: md.gid(),
-                ino: md.ino(),
-                mt: (md.mtime(), md.mtime_nsec()),
-                ct: (md.ctime(), md.ctime_nsec()),
-            };
-            if ft.is_dir() {
-                e.kind = Kind::Dir;
-                t.insert(path.clone(), e);
-                self.walk_dir(&path, t, prev, trust);
-                continue;
-            }
-            if ft.is_symlink() {
-                e.kind = Kind::Link(fs::read_link(&path).map(|p| p.to_string_lossy().into_owned()).unwrap_or_default());
-            } else if ft.is_file() {
-                let size = md.len();
-                let reuse = prev
-                    .and_then(|p| p.get(&path))
-                    .filter(|p| p.ino == e.ino && p.mt == e.mt && p.ct == e.ct && e.mt.0 < trust && e.ct.0 < trust)
-                    .and_then(|p| match &p.kind {
-                        Kind::File { size: s, kept, hash } if *s == size && (!*kept || self.blobs.contains_key(hash)) => {
-                            Some(p.kind.clone())
-                        }
-                        _ => None,
-                    });
-                e.kind = match reuse {
-                    Some(k) => k,
-                    None => self.capture(&path, &md),
-                };
-            }
-            t.insert(path, e);
-        }
-    }
-
-    fn capture(&mut self, path: &str, md: &fs::Metadata) -> Kind {
-        let size = md.len();
-        // The agent cannot change root's read-only files outside its own folders, so a
-        // copy of them would only cost memory. With --root everything is kept.
-        let base = self.skip_base
-            && md.uid() == 0
-            && md.mode() & 0o022 == 0
-            && !(path.starts_with("/work/") || path.starts_with("/home/") || path.starts_with("/tmp/"));
-        // Hard stop at twice the soft limit, so a huge disk cannot eat the box's memory.
-        if size > BIG || base || self.used + size as usize > 2 * self.cap {
-            let mut key = Vec::new();
-            for x in [size as i64, md.mtime(), md.mtime_nsec(), md.ino() as i64] {
-                key.extend_from_slice(&x.to_le_bytes());
-            }
-            return Kind::File { hash: fnv(&key) | 1, size, kept: false };
-        }
-        match fs::read(path) {
-            Ok(data) => {
-                let h = fnv(&data);
-                let size = data.len() as u64;
-                if !self.blobs.contains_key(&h) {
-                    self.used += data.len();
-                    self.blobs.insert(h, Arc::new(data));
-                }
-                Kind::File { hash: h, size, kept: true }
-            }
-            Err(_) => Kind::File { hash: 0, size, kept: false },
-        }
-    }
-
-    fn take(&mut self, name: &str, step: u64, note: &str) -> Arc<Tree> {
-        let tree = self.walk();
-        if step == 0 {
-            self.list.retain(|s| s.name != name);
-        }
-        self.list.push(Snap { name: name.to_string(), step, tree: tree.clone(), ticks: ticks(), note: note.to_string() });
-        self.prune();
-        tree
-    }
-
-    fn bytes(&self) -> usize {
-        self.used
-    }
-
-    fn prune(&mut self) {
-        loop {
-            let autos: Vec<usize> = self.list.iter().enumerate().filter(|(_, s)| s.step > 0).map(|(i, _)| i).collect();
-            let over_count = autos.len() > KEEP_STEPS;
-            let over_bytes = autos.len() > 1 && self.bytes() > self.cap;
-            if !(over_count || over_bytes) {
-                break;
-            }
-            self.list.remove(autos[0]);
-            self.gc();
-        }
-    }
-
-    fn gc(&mut self) {
-        let mut live: HashSet<u64> = HashSet::new();
-        let trees = self.list.iter().map(|s| s.tree.clone()).chain(self.cache.clone()).chain(self.last_post.clone());
-        for t in trees {
-            for e in t.values() {
-                if let Kind::File { hash, kept: true, .. } = e.kind {
-                    live.insert(hash);
-                }
-            }
-        }
-        self.blobs.retain(|h, _| live.contains(h));
-        self.used = self.blobs.values().map(|b| b.len()).sum();
-    }
-
-    fn find(&self, name: &str) -> Option<&Snap> {
-        if let Some(n) = name.strip_prefix("step-") {
-            let n: u64 = n.parse().ok()?;
-            return self.list.iter().find(|s| s.step == n);
-        }
-        self.list.iter().rev().find(|s| s.name == name && s.step == 0)
-    }
-
-    fn last_named(&self) -> &Snap {
-        self.list.iter().rev().find(|s| s.step == 0).expect("boot checkpoint")
-    }
-
-    fn blob(&self, k: &Kind) -> Option<Arc<Vec<u8>>> {
-        match k {
-            Kind::File { hash, kept: true, .. } => self.blobs.get(hash).cloned(),
-            _ => None,
-        }
-    }
-
-    /// Put the files back the way they were in `target`.
-    fn restore(&mut self, target: &Tree) -> (usize, usize, Vec<String>) {
-        let cur = self.walk();
-        let mut removed = 0;
-        let mut restored = 0;
-        let mut failed = vec![];
-        for (p, e) in cur.iter().rev() {
-            let gone = match target.get(p) {
-                None => true,
-                Some(t) => std::mem::discriminant(&t.kind) != std::mem::discriminant(&e.kind),
-            };
-            if gone {
-                let r = if matches!(e.kind, Kind::Dir) { fs::remove_dir_all(p) } else { fs::remove_file(p) };
-                match r {
-                    Ok(_) => removed += 1,
-                    Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-                    Err(e) => failed.push(format!("{p}: {e}")),
-                }
-            }
-        }
-        for (p, t) in target.iter() {
-            let now = fs::symlink_metadata(p).ok();
-            let same = now.is_some() && cur.get(p).map(|c| c.kind == t.kind).unwrap_or(false);
-            match &t.kind {
-                Kind::Dir => {
-                    if now.is_none() {
-                        match fs::create_dir(p) {
-                            Ok(_) => restored += 1,
-                            Err(e) => failed.push(format!("{p}: {e}")),
-                        }
-                    }
-                }
-                Kind::File { kept, .. } => {
-                    if !same {
-                        if !*kept {
-                            failed.push(format!("{p}: not kept in checkpoints (too big, or the copy budget was full)"));
-                            continue;
-                        }
-                        if let Some(b) = self.blob(&t.kind) {
-                            let _ = fs::remove_file(p);
-                            match fs::write(p, &b[..]) {
-                                Ok(_) => restored += 1,
-                                Err(e) => failed.push(format!("{p}: {e}")),
-                            }
-                        }
-                    }
-                }
-                Kind::Link(to) => {
-                    if !same {
-                        let _ = fs::remove_file(p);
-                        match symlink(to, p) {
-                            Ok(_) => restored += 1,
-                            Err(e) => failed.push(format!("{p}: {e}")),
-                        }
-                    }
-                }
-                Kind::Other => {}
-            }
-        }
-        for (p, t) in target.iter().rev() {
-            if matches!(t.kind, Kind::Other) {
-                continue;
-            }
-            let Ok(md) = fs::symlink_metadata(p) else { continue };
-            if md.uid() != t.uid || md.gid() != t.gid {
-                let _ = lchown(p, Some(t.uid), Some(t.gid));
-            }
-            if !matches!(t.kind, Kind::Link(_)) && (md.mode() & 0o7777) != t.mode {
-                let _ = fs::set_permissions(p, fs::Permissions::from_mode(t.mode));
-            }
-        }
-        (restored, removed, failed)
-    }
-}
-
-struct Changes {
-    added: Vec<String>,
-    modified: Vec<String>,
-    deleted: Vec<String>,
-    n_added: usize,
-    n_modified: usize,
-    n_deleted: usize,
-}
-
-impl Changes {
-    fn is_empty(&self) -> bool {
-        self.n_added + self.n_modified + self.n_deleted == 0
-    }
-    fn json(&self) -> Value {
-        let cap = |v: &Vec<String>| -> Value {
-            let mut v: Vec<Value> = v.iter().take(40).map(|s| json!(s)).collect();
-            if v.len() == 40 {
-                v.push(json!("..."));
-            }
-            Value::Array(v)
-        };
-        json!({
-            "added": cap(&self.added), "modified": cap(&self.modified), "deleted": cap(&self.deleted),
-            "counts": {"added": self.n_added, "modified": self.n_modified, "deleted": self.n_deleted}
-        })
-    }
-    fn short(&self) -> String {
-        if self.is_empty() {
-            return "no file changes".into();
-        }
-        format!("+{} ~{} -{}", self.n_added, self.n_modified, self.n_deleted)
-    }
-}
-
-fn parent(p: &str) -> &str {
-    match p.rfind('/') {
-        Some(0) | None => "/",
-        Some(i) => &p[..i],
-    }
-}
-
-fn diff_trees(a: &Tree, b: &Tree) -> Changes {
-    let mut c = Changes { added: vec![], modified: vec![], deleted: vec![], n_added: 0, n_modified: 0, n_deleted: 0 };
-    let show = |p: &str, e: &Ent| if matches!(e.kind, Kind::Dir) { format!("{p}/") } else { p.to_string() };
-    for (p, e) in b {
-        match a.get(p) {
-            None => {
-                c.n_added += 1;
-                if a.contains_key(parent(p)) || parent(p) == "/" {
-                    c.added.push(show(p, e));
-                }
-            }
-            Some(o) => {
-                let kind_changed = std::mem::discriminant(&o.kind) != std::mem::discriminant(&e.kind);
-                let content = !matches!(e.kind, Kind::Dir) && o.kind != e.kind;
-                let meta = o.mode != e.mode || o.uid != e.uid || o.gid != e.gid;
-                if kind_changed || content || meta {
-                    c.n_modified += 1;
-                    c.modified.push(show(p, e));
-                }
-            }
-        }
-    }
-    for (p, e) in a {
-        if !b.contains_key(p) {
-            c.n_deleted += 1;
-            if b.contains_key(parent(p)) || parent(p) == "/" {
-                c.deleted.push(show(p, e));
-            }
-        }
-    }
-    c
-}
-
-fn text_of(b: &Option<Arc<Vec<u8>>>) -> Option<&str> {
-    match b {
-        None => Some(""),
-        Some(v) if v.len() <= 256 << 10 => std::str::from_utf8(v).ok(),
-        _ => None,
-    }
-}
-
-fn unified(s: &Snaps, a: &Tree, b: &Tree, ch: &Changes) -> String {
-    let mut out = String::new();
-    let mut paths: Vec<&String> = vec![];
-    for (p, e) in b {
-        if matches!(e.kind, Kind::File { .. }) && a.get(p).map(|o| o.kind != e.kind).unwrap_or(true) {
-            paths.push(p);
-        }
-    }
-    for (p, e) in a {
-        if matches!(e.kind, Kind::File { .. }) && !b.contains_key(p) {
-            paths.push(p);
-        }
-    }
-    let _ = ch;
-    for p in paths {
-        if out.len() > DIFF_CAP {
-            out.push_str("... (more changes, diff cut)\n");
-            break;
-        }
-        let old = a.get(p).and_then(|e| s.blob(&e.kind));
-        let new = b.get(p).and_then(|e| s.blob(&e.kind));
-        let (Some(o), Some(n)) = (text_of(&old), text_of(&new)) else {
-            out.push_str(&format!("Binary or big file changed: {p}\n"));
-            continue;
-        };
-        let d = similar::TextDiff::from_lines(o, n);
-        let u = d.unified_diff().context_radius(2).header(&format!("a{p}"), &format!("b{p}")).to_string();
-        out.push_str(&u);
-    }
-    if out.len() > DIFF_CAP + 4096 {
-        let mut cut = DIFF_CAP + 4096;
-        while !out.is_char_boundary(cut) {
-            cut -= 1;
-        }
-        out.truncate(cut);
-        out.push_str("\n... (diff cut)\n");
-    }
-    out
-}
+/// What Debian, Ubuntu and most images use when they say nothing.
+const PATH_IMAGE: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
+/// An image box: the box's disk, its own changes to the image, and the image itself.
+const DISK: &str = "/nb/disk";
+const UPPER: &str = "/nb/disk/upper";
+const LOWER: &str = "/nb/base/root";
+const COPIES: &str = "/nb/disk/nb/copies";
+const WALK_CACHE: &str = "/nb/disk/nb/walk.tsv";
 
 // ---------------------------------------------------------------- helpers
 
@@ -465,22 +64,6 @@ fn proc_start(pid: u32) -> Option<u64> {
     let s = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
     let rest = &s[s.rfind(')')? + 2..];
     rest.split_whitespace().nth(19)?.parse().ok()
-}
-
-fn agent_pids() -> Vec<(u32, u64)> {
-    let mut v = vec![];
-    if let Ok(rd) = fs::read_dir("/proc") {
-        for e in rd.flatten() {
-            let Some(pid) = e.file_name().to_str().and_then(|s| s.parse::<u32>().ok()) else { continue };
-            let Ok(md) = fs::metadata(format!("/proc/{pid}")) else { continue };
-            if md.uid() == AGENT_UID {
-                if let Some(st) = proc_start(pid) {
-                    v.push((pid, st));
-                }
-            }
-        }
-    }
-    v
 }
 
 fn read_env_file() -> Vec<(String, String)> {
@@ -509,33 +92,78 @@ fn cmdline_has(flag: &str) -> bool {
     fs::read_to_string("/proc/cmdline").unwrap_or_default().split_whitespace().any(|w| w == flag)
 }
 
-fn agent_cmd(prog: &str, root: bool, extra_env: &[(String, String)]) -> Command {
-    let mut c = Command::new(prog);
-    let (home, user) = if root { ("/root", "root") } else { ("/home/agent", "agent") };
-    c.env_clear()
-        .env("PATH", PATH_ENV)
-        .env("HOME", home)
-        .env("USER", user)
-        .env("LOGNAME", user)
-        .env("SHELL", "/bin/sh")
-        .env("TERM", "dumb")
-        .env("LANG", "C.UTF-8")
-        .env("HOSTNAME", "nakedbox");
-    for (k, v) in extra_env {
-        c.env(k, v);
-    }
-    if !root {
-        c.uid(AGENT_UID).gid(AGENT_GID);
-    }
-    c
+fn hostname() -> String {
+    fs::read_to_string("/proc/sys/kernel/hostname").unwrap_or_default().trim().to_string()
 }
 
-fn resolve(path: &str) -> String {
-    if path.starts_with('/') {
-        path.to_string()
+fn disk_size(path: &str) -> (u64, u64) {
+    let mut sv: libc::statvfs = unsafe { std::mem::zeroed() };
+    let p = CString::new(path).unwrap_or_default();
+    if unsafe { libc::statvfs(p.as_ptr(), &mut sv) } == 0 {
+        (sv.f_blocks as u64 * sv.f_frsize as u64, sv.f_bavail as u64 * sv.f_frsize as u64)
     } else {
-        format!("/work/{path}")
+        (0, 0)
     }
+}
+
+/// Is this an image box? (init says so once the image is in place)
+fn image_box() -> bool {
+    fs::read_to_string("/run/nb/kind").map(|s| s.trim() == "image").unwrap_or(false)
+}
+
+/// The list of trusted certificates that also holds the extra ones from the door (if any).
+fn ca_list() -> Option<&'static str> {
+    static LIST: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    LIST.get_or_init(|| fs::read_to_string(ns::CA_LIST).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty())).as_deref()
+}
+
+/// An image box's settings for a program: the image's own, then what every image box gets on
+/// top (no questions, no update nags, the network door for Node's own fetch too, and the extra
+/// certificates for every tool that keeps its own list).
+fn image_env(img: &ns::Image, proxy: bool, root: bool) -> Vec<(String, String)> {
+    let mut v: Vec<(String, String)> = img.env.clone();
+    // the image's Node, if it says (the official node images do)
+    let node = v.iter().find(|(k, _)| k == "NODE_VERSION").and_then(|(_, x)| x.split('.').next()?.parse::<u32>().ok());
+    let mut add = |k: &str, val: &str| {
+        if !v.iter().any(|(x, _)| x == k) {
+            v.push((k.to_string(), val.to_string()));
+        }
+    };
+    add("PATH", PATH_IMAGE);
+    add("LANG", "C.UTF-8");
+    for (k, val) in [
+        ("DEBIAN_FRONTEND", "noninteractive"),
+        ("PIP_DISABLE_PIP_VERSION_CHECK", "1"),
+        ("NPM_CONFIG_UPDATE_NOTIFIER", "false"),
+        ("NPM_CONFIG_FUND", "false"),
+        ("GIT_TERMINAL_PROMPT", "0"),
+    ] {
+        add(k, val);
+    }
+    if root {
+        add("PIP_ROOT_USER_ACTION", "ignore");
+    }
+    if proxy {
+        // Node's own fetch() through the door too (Node 22.21 and up read this)
+        add("NODE_USE_ENV_PROXY", "1");
+        if let Some(list) = ca_list() {
+            for k in ["SSL_CERT_FILE", "REQUESTS_CA_BUNDLE", "PIP_CERT", "CURL_CA_BUNDLE", "GIT_SSL_CAINFO", "CARGO_HTTP_CAINFO", "DENO_CERT"] {
+                add(k, list);
+            }
+            add("NODE_EXTRA_CA_CERTS", ns::CA_OWN);
+        }
+        // ...without a warning on every run that this is new. Only where the image says its
+        // Node is 22 or newer: an older Node refuses to start with the flag.
+        if node.is_some_and(|m| m >= 22) {
+            let quiet = "--disable-warning=UNDICI-EHPA";
+            match v.iter_mut().find(|(k, _)| k == "NODE_OPTIONS") {
+                Some((_, o)) if !o.contains(quiet) => *o = format!("{o} {quiet}").trim().to_string(),
+                Some(_) => {}
+                None => v.push(("NODE_OPTIONS".into(), quiet.into())),
+            }
+        }
+    }
+    v
 }
 
 /// Keeps the first and the last OUT_HALF bytes of a stream.
@@ -638,8 +266,14 @@ struct Browser {
 
 impl Browser {
     fn start(env: &[(String, String)]) -> io::Result<Browser> {
-        let mut c = agent_cmd("/usr/bin/nakedeye", false, env);
-        c.arg("mcp").current_dir("/work").stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
+        // the box's own browser: it runs outside the agent's view, as the agent's user
+        let mut c = Command::new("/usr/bin/nakedeye");
+        c.env_clear().env("PATH", PATH_ENV).env("HOME", "/home/agent").env("USER", "agent").env("LANG", "C.UTF-8").env("TERM", "dumb");
+        for (k, v) in env {
+            c.env(k, v);
+        }
+        c.uid(AGENT_UID).gid(AGENT_GID);
+        c.arg("mcp").current_dir("/home/agent").stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
         let mut child = c.spawn()?;
         let stdin = child.stdin.take().unwrap();
         let out = BufReader::new(child.stdout.take().unwrap());
@@ -676,11 +310,21 @@ struct State {
     browser: Mutex<Option<Browser>>,
     browser_pid: AtomicU32,
     timeline: Mutex<Vec<Value>>,
+    /// the network door, for programs in the box
     env: Vec<(String, String)>,
     allow_root: bool,
-    /// /work is on the box's own disk (not in memory)
+    /// the agent's files are on the box's own disk (not in memory)
     on_disk: bool,
     started: Instant,
+    /// the agent's own view of the box, and its id
+    ns: Option<(File, u64)>,
+    image: Option<ns::Image>,
+    agent: ns::User,
+    root_user: ns::User,
+    /// where the agent works: /work, or the folder the image names
+    workdir: String,
+    /// the agent's shell, and whether it starts as a login shell
+    shell: (String, bool),
 }
 
 impl State {
@@ -702,6 +346,64 @@ impl State {
         }
     }
 
+    /// A path as nakedboxd sees it (the agent's view of an image box is mounted at /nb/root).
+    fn view(&self, p: &str) -> String {
+        if self.image.is_some() {
+            format!("{}{p}", ns::ROOT)
+        } else {
+            p.to_string()
+        }
+    }
+
+    fn resolve(&self, path: &str) -> String {
+        if path.starts_with('/') {
+            path.to_string()
+        } else if self.workdir == "/" {
+            format!("/{path}")
+        } else {
+            format!("{}/{path}", self.workdir)
+        }
+    }
+
+    /// A program run as the agent (or as root), inside the agent's view of the box.
+    fn agent_cmd(&self, prog: &str, root: bool, extra_env: &[(String, String)], cwd: &str) -> Command {
+        let u = if root { &self.root_user } else { &self.agent };
+        let mut c = Command::new(prog);
+        c.env_clear();
+        match &self.image {
+            Some(img) => {
+                let proxy = self.env.iter().any(|(k, _)| k == "https_proxy");
+                c.envs(image_env(img, proxy, u.uid == 0));
+            }
+            None => {
+                c.env("PATH", PATH_ENV).env("SHELL", "/bin/sh").env("LANG", "C.UTF-8");
+            }
+        }
+        c.env("HOME", &u.home).env("USER", &u.name).env("LOGNAME", &u.name).env("TERM", "dumb").env("HOSTNAME", hostname());
+        for (k, v) in extra_env {
+            c.env(k, v);
+        }
+        let nsfd = self.ns.as_ref().map(|(f, _)| f.as_raw_fd()).unwrap_or(-1);
+        let dir = CString::new(cwd).unwrap_or_default();
+        let (uid, gid, groups) = (u.uid, u.gid, u.groups.clone());
+        unsafe {
+            c.pre_exec(move || {
+                // into the agent's view first: after this, every path is the agent's
+                if nsfd >= 0 && libc::setns(nsfd, libc::CLONE_NEWNS) != 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                if libc::chdir(dir.as_ptr()) != 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                if libc::setgroups(groups.len(), groups.as_ptr()) != 0 || libc::setgid(gid) != 0 || libc::setuid(uid) != 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        c
+    }
+
     /// Run `f` as a numbered step: checkpoint before, report changed files after.
     fn step<F: FnOnce(&State) -> Result<Value, String>>(&self, what: Value, f: F) -> Result<Value, String> {
         let _g = self.step_lock.lock().unwrap();
@@ -710,19 +412,18 @@ impl State {
             s.step += 1;
             let n = s.step;
             let pre = s.take(&format!("step-{n}"), n, &what.to_string());
-            let drift = s.last_post.as_ref().map(|lp| diff_trees(lp, &pre));
+            let drift = s.last_post.clone().map(|lp| s.diff(&lp, &pre));
             s.undo_base = None;
             (n, pre, drift)
         };
         let t0 = Instant::now();
         let res = f(self);
-        let post = {
+        let ch = {
             let mut s = self.snaps.lock().unwrap();
             let post = s.walk();
             s.last_post = Some(post.clone());
-            post
+            s.diff(&pre, &post)
         };
-        let ch = diff_trees(&pre, &post);
         let mut entry = json!({"step": n, "ms": t0.elapsed().as_millis() as u64, "changes": ch.short()});
         if let Value::Object(m) = &what {
             for (k, v) in m {
@@ -733,7 +434,7 @@ impl State {
             Ok(mut v) => {
                 v["step"] = json!(n);
                 v["changes"] = ch.json();
-                if let Some(d) = drift.filter(|d| !d.is_empty()) {
+                if let Some(d) = drift.filter(|d: &Changes| !d.is_empty()) {
                     v["background_changes"] = d.json();
                     entry["background_changes"] = json!(d.short());
                 }
@@ -768,8 +469,8 @@ fn op_run(st: &State, r: &Value) -> Result<Value, String> {
     if root && !st.allow_root {
         return Err("root is turned off for this box (start nakedbox with --root to allow it)".into());
     }
-    let cwd = resolve(s(r, "cwd").unwrap_or("/work"));
-    if !fs::metadata(&cwd).map(|m| m.is_dir()).unwrap_or(false) {
+    let cwd = st.resolve(s(r, "cwd").unwrap_or(&st.workdir));
+    if !fs::metadata(st.view(&cwd)).map(|m| m.is_dir()).unwrap_or(false) {
         return Err(format!("folder not found: {cwd}"));
     }
     let stdin_data = s(r, "stdin").map(|x| x.to_string());
@@ -784,8 +485,12 @@ fn op_run(st: &State, r: &Value) -> Result<Value, String> {
                 }
             }
         }
-        let mut c = agent_cmd("/bin/sh", root, &env);
-        c.arg("-l").arg("-c").arg(&cmd).current_dir(&cwd).process_group(0);
+        let (sh, login) = &st.shell;
+        let mut c = st.agent_cmd(sh, root, &env, &cwd);
+        if *login {
+            c.arg("-l");
+        }
+        c.arg("-c").arg(&cmd).process_group(0);
         c.stdin(if stdin_data.is_some() { Stdio::piped() } else { Stdio::null() });
         c.stdout(Stdio::piped()).stderr(Stdio::piped());
         let t0 = Instant::now();
@@ -838,18 +543,16 @@ fn op_run(st: &State, r: &Value) -> Result<Value, String> {
 }
 
 fn helper_cmd(st: &State, args: &[&str]) -> Command {
-    let mut c = agent_cmd("/proc/self/exe", false, &st.env);
-    c.args(args).current_dir("/work");
+    // nakedboxd itself, run as the agent inside its view (/proc/self/exe works from anywhere)
+    let mut c = st.agent_cmd("/proc/self/exe", false, &st.env, &st.workdir);
+    c.args(args);
     c
 }
 
 fn op_read(st: &State, r: &Value) -> Result<Value, String> {
-    let path = resolve(s(r, "path").ok_or("path is required")?);
+    let path = st.resolve(s(r, "path").ok_or("path is required")?);
     let max = r.get("max_bytes").and_then(|v| v.as_u64()).unwrap_or(4 << 20).min(64 << 20);
-    let o = helper_cmd(st, &["--helper-read", &path, &max.to_string()])
-        .stdin(Stdio::null())
-        .output()
-        .map_err(|e| e.to_string())?;
+    let o = helper_cmd(st, &["--helper-read", &path, &max.to_string()]).stdin(Stdio::null()).output().map_err(|e| e.to_string())?;
     if !o.status.success() {
         return Err(String::from_utf8_lossy(&o.stderr).trim().to_string());
     }
@@ -857,7 +560,7 @@ fn op_read(st: &State, r: &Value) -> Result<Value, String> {
     if let Some(rest) = data.strip_prefix(b"DIR\n") {
         return Ok(json!({"path": path, "dir": true, "entries": String::from_utf8_lossy(rest)}));
     }
-    let size = fs::metadata(&path).map(|m| m.len()).unwrap_or(data.len() as u64);
+    let size = fs::metadata(st.view(&path)).map(|m| m.len()).unwrap_or(data.len() as u64);
     let truncated = (data.len() as u64) < size;
     let force_b64 = s(r, "encoding") == Some("base64");
     match (force_b64, std::str::from_utf8(&data)) {
@@ -867,7 +570,7 @@ fn op_read(st: &State, r: &Value) -> Result<Value, String> {
 }
 
 fn op_write(st: &State, r: &Value) -> Result<Value, String> {
-    let path = resolve(s(r, "path").ok_or("path is required")?);
+    let path = st.resolve(s(r, "path").ok_or("path is required")?);
     let content = s(r, "content").unwrap_or("");
     let data = if s(r, "encoding") == Some("base64") { b64dec(content)? } else { content.as_bytes().to_vec() };
     let append = r.get("append").and_then(|v| v.as_bool()).unwrap_or(false);
@@ -894,10 +597,35 @@ fn op_write(st: &State, r: &Value) -> Result<Value, String> {
     })
 }
 
+/// The agent's programs: everything living in its view of the box (the browser and the box's
+/// own machinery live outside it).
+fn agent_pids(st: &State) -> Vec<(u32, u64)> {
+    let me = std::process::id();
+    let mut v = vec![];
+    if let Ok(rd) = fs::read_dir("/proc") {
+        for e in rd.flatten() {
+            let Some(pid) = e.file_name().to_str().and_then(|s| s.parse::<u32>().ok()) else { continue };
+            if pid == me || pid == 1 {
+                continue;
+            }
+            let mine = match &st.ns {
+                Some((_, ino)) => ns::mnt_of(pid) == Some(*ino),
+                None => fs::metadata(format!("/proc/{pid}")).map(|m| m.uid() == AGENT_UID).unwrap_or(false),
+            };
+            if mine {
+                if let Some(t) = proc_start(pid) {
+                    v.push((pid, t));
+                }
+            }
+        }
+    }
+    v
+}
+
 fn kill_after(st: &State, t: u64) -> usize {
     let bpid = st.browser_pid.load(Ordering::SeqCst);
     let mut n = 0;
-    for (pid, start) in agent_pids() {
+    for (pid, start) in agent_pids(st) {
         if start >= t && pid != bpid {
             unsafe {
                 libc::kill(pid as i32, libc::SIGKILL);
@@ -920,8 +648,8 @@ fn do_rewind(st: &State, target: Arc<Tree>, t: u64, label: &str) -> Result<Value
     let (restored, removed, failed) = s.restore(&target);
     let after = s.walk();
     s.last_post = Some(after.clone());
-    let left = diff_trees(&target, &after);
-    let undone = diff_trees(&before, &after);
+    let left = s.diff(&target, &after);
+    let undone = s.diff(&before, &after);
     drop(s);
     let v = json!({
         "rewound_to": label, "restored": restored, "removed": removed, "stopped_processes": killed,
@@ -980,7 +708,7 @@ fn op_checkpoint(st: &State, r: &Value) -> Result<Value, String> {
     let mut s = st.snaps.lock().unwrap();
     let t0 = Instant::now();
     let tree = s.take(&name, 0, "");
-    let files = tree.values().filter(|e| matches!(e.kind, Kind::File { .. })).count();
+    let files = tree.values().filter(|e| matches!(e.kind, snap::Kind::File { .. })).count();
     let bytes = s.bytes();
     drop(s);
     st.note(json!({"op":"checkpoint","name":name}));
@@ -1006,10 +734,10 @@ fn op_changes(st: &State, r: &Value) -> Result<Value, String> {
         (snap.tree.clone(), snap.name.clone())
     };
     let now = s.walk();
-    let ch = diff_trees(&base, &now);
+    let ch = s.diff(&base, &now);
     let mut v = json!({"since": label, "changes": ch.json()});
     if with_diff {
-        v["diff"] = json!(unified(&s, &base, &now, &ch));
+        v["diff"] = json!(s.unified(&base, &now));
     }
     Ok(v)
 }
@@ -1056,40 +784,73 @@ fn op_web(st: &State, r: &Value) -> Result<Value, String> {
     Err(format!("browser failed: {last_err}"))
 }
 
+fn arch() -> &'static str {
+    match std::env::consts::ARCH {
+        "x86_64" => "x86_64 (64-bit Intel/AMD)",
+        "aarch64" => "aarch64 (64-bit ARM)",
+        "x86" => "i686 (32-bit x86)",
+        other => other,
+    }
+}
+
 fn op_info(st: &State) -> Result<Value, String> {
     let mem = fs::read_to_string("/proc/meminfo").unwrap_or_default();
     let kb = |k: &str| -> u64 {
         mem.lines().find(|l| l.starts_with(k)).and_then(|l| l.split_whitespace().nth(1)).and_then(|x| x.parse().ok()).unwrap_or(0)
     };
-    let mut sv: libc::statvfs = unsafe { std::mem::zeroed() };
-    let root = std::ffi::CString::new("/work").unwrap();
-    let (dtot, dfree) = if unsafe { libc::statvfs(root.as_ptr(), &mut sv) } == 0 {
-        ((sv.f_blocks as u64 * sv.f_frsize as u64) / 1024, (sv.f_bavail as u64 * sv.f_frsize as u64) / 1024)
-    } else {
-        (0, 0)
-    };
     let disk_kind = fs::read_to_string("/run/disk").unwrap_or_default().trim().to_string();
+    let (dtot, dfree) = disk_size(if st.image.is_some() { DISK } else { "/work" });
     let cpus = fs::read_to_string("/proc/cpuinfo").unwrap_or_default().lines().filter(|l| l.starts_with("processor")).count();
     let procs = fs::read_dir("/proc").map(|r| r.flatten().filter(|e| e.file_name().to_str().map(|s| s.parse::<u32>().is_ok()).unwrap_or(false)).count()).unwrap_or(0);
     let s = st.snaps.lock().unwrap();
-    Ok(json!({
+    let on_disk = disk_kind == "disk";
+    let (you, note) = match &st.image {
+        Some(img) => (
+            format!("{} (uid {}) in the {} image, home {}, work folder {}", st.agent.name, st.agent.uid, img.name, st.agent.home, st.workdir),
+            if on_disk { "everything you change in the image is on the box's own disk" } else { "your changes live in memory" },
+        ),
+        None => (
+            "agent (uid 1000), home /home/agent, work folder /work".to_string(),
+            if on_disk { "/work is on the box's own disk and survives restarts" } else { "the whole disk lives in memory" },
+        ),
+    };
+    let mut v = json!({
         "nakedbox": VERSION,
         "kernel": fs::read_to_string("/proc/sys/kernel/osrelease").unwrap_or_default().trim(),
-        "arch": "i686 (32-bit x86)",
+        "arch": arch(),
         "uptime_ms": uptime_ms(),
         "memory_mb": {"total": kb("MemTotal:") / 1024, "available": kb("MemAvailable:") / 1024},
-        "disk_mb": {"total": dtot / 1024, "free": dfree / 1024, "kind": if disk_kind == "disk" { "disk" } else { "memory" },
-            "note": if disk_kind == "disk" { "/work is on the box's own disk and survives restarts" } else { "the whole disk lives in memory" }},
+        "disk_mb": {"total": dtot >> 20, "free": dfree >> 20, "kind": if on_disk { "disk" } else { "memory" }, "note": note},
         "cpus": cpus,
-        "hostname": fs::read_to_string("/proc/sys/kernel/hostname").unwrap_or_default().trim(),
-        "checkpoint_mb": {"used": s.used >> 20, "limit": s.cap >> 20},
+        "hostname": hostname(),
+        "checkpoint_mb": {"used": s.used >> 20, "limit": s.cap >> 20, "kept_on": if st.image.is_some() { "disk" } else { "memory" }},
         "network": fs::read_to_string("/run/net").unwrap_or_default().trim(),
         "processes": procs,
-        "you_are": "agent (uid 1000), home /home/agent, work folder /work",
+        "you_are": you,
+        "work_folder": st.workdir,
         "steps": s.step,
         "checkpoints": s.list.iter().filter(|x| x.step == 0).map(|x| x.name.clone()).collect::<Vec<_>>(),
         "daemon_up_ms": st.started.elapsed().as_millis() as u64,
-    }))
+    });
+    if let Some(img) = &st.image {
+        v["image"] = json!({"name": img.name, "digest": img.digest, "os": os_name()});
+    }
+    Ok(v)
+}
+
+/// The image's own name for its system, like "Debian GNU/Linux 13 (trixie)".
+fn os_name() -> String {
+    let root = Path::new(ns::ROOT);
+    for f in ["etc/os-release", "usr/lib/os-release"] {
+        if let Ok(t) = fs::read_to_string(root.join(f)) {
+            for l in t.lines() {
+                if let Some(v) = l.strip_prefix("PRETTY_NAME=") {
+                    return v.trim().trim_matches('"').trim_matches('\'').to_string();
+                }
+            }
+        }
+    }
+    String::new()
 }
 
 fn op_timeline(st: &State, r: &Value) -> Result<Value, String> {
@@ -1099,11 +860,12 @@ fn op_timeline(st: &State, r: &Value) -> Result<Value, String> {
     Ok(json!({"timeline": t[start..].to_vec(), "total": t.len()}))
 }
 
-/// Write /work out to the box's disk now. A box can be cut off at any moment (its
-/// computer shuts down, the emulator is killed), and without this the last half
-/// minute of finished work would still be only in memory.
-fn flush_work() {
-    if let Ok(f) = File::open("/work") {
+/// Write the agent's files out to the box's disk now. A box can be cut off at any moment (its
+/// computer shuts down, the emulator is killed), and without this the last half minute of
+/// finished work would still be only in memory.
+fn flush_work(st: &State) {
+    let dir = if st.image.is_some() { DISK } else { "/work" };
+    if let Ok(f) = File::open(dir) {
         unsafe {
             libc::syncfs(f.as_raw_fd());
         }
@@ -1114,7 +876,7 @@ fn handle(st: &State, r: &Value) -> Result<Value, String> {
     let op = s(r, "op").unwrap_or("");
     let out = handle_op(st, op, r);
     if st.on_disk && matches!(op, "run" | "write" | "rewind" | "undo") {
-        flush_work();
+        flush_work(st);
     }
     out
 }
@@ -1134,14 +896,21 @@ fn handle_op(st: &State, op: &str, r: &Value) -> Result<Value, String> {
         "info" => op_info(st),
         "timeline" => op_timeline(st, r),
         "poweroff" => {
-            std::thread::spawn(|| {
+            if st.image.is_some() && st.on_disk {
+                // the next start then knows which copies go with which files
+                if let Ok(s) = st.snaps.try_lock() {
+                    s.save_cache(Path::new(WALK_CACHE));
+                }
+            }
+            let disk = if st.image.is_some() { DISK } else { "/work" };
+            std::thread::spawn(move || {
                 std::thread::sleep(Duration::from_millis(100));
                 unsafe {
                     // Stop every program, write everything out and close the disk cleanly.
                     libc::kill(-1, libc::SIGKILL);
                     libc::sync();
-                    let work = std::ffi::CString::new("/work").unwrap();
-                    libc::mount(std::ptr::null(), work.as_ptr(), std::ptr::null(), libc::MS_REMOUNT | libc::MS_RDONLY, std::ptr::null());
+                    let d = CString::new(disk).unwrap();
+                    libc::mount(std::ptr::null(), d.as_ptr(), std::ptr::null(), libc::MS_REMOUNT | libc::MS_RDONLY, std::ptr::null());
                     libc::sync();
                     libc::reboot(libc::RB_AUTOBOOT);
                 }
@@ -1255,14 +1024,169 @@ fn make_raw(fd: i32) {
     }
 }
 
+// ---------------------------------------------------------------- start-up
+
+/// The image box's few files of its own, written before the agent's view is made: names for
+/// this box (hosts, hostname), the network's name server, and the agent's work folder.
+fn prepare_image_root() {
+    let r = ns::ROOT;
+    let real_dir = |p: &str| fs::symlink_metadata(p).map(|m| m.file_type().is_dir()).unwrap_or(false);
+    let etc = format!("{r}/etc");
+    if !real_dir(&etc) {
+        let _ = fs::remove_file(&etc);
+        let _ = fs::create_dir(&etc);
+    }
+    let put = |name: &str, text: &str| {
+        let p = format!("{etc}/{name}");
+        let _ = fs::remove_file(&p);
+        if let Ok(mut f) = OpenOptions::new().write(true).create_new(true).custom_flags(libc::O_NOFOLLOW).mode(0o644).open(&p) {
+            let _ = f.write_all(text.as_bytes());
+        }
+    };
+    let host = hostname();
+    put("hostname", &format!("{host}\n"));
+    put("hosts", &format!("127.0.0.1\tlocalhost\n127.0.1.1\t{host}\n"));
+    if let Ok(rc) = fs::read_to_string("/etc/resolv.conf") {
+        put("resolv.conf", &rc);
+    }
+    // a fresh /tmp at every start, as on any computer (init cleared the old one)
+    let tmp = format!("{r}/tmp");
+    if !real_dir(&tmp) {
+        let _ = fs::remove_file(&tmp);
+        let _ = fs::create_dir(&tmp);
+    }
+    let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o1777));
+    if let Some(img) = ns::image() {
+        let u = ns::user(r, &img.user);
+        let wd = if img.workdir.is_empty() { "/work".to_string() } else { img.workdir.clone() };
+        let p = format!("{r}{wd}");
+        if fs::symlink_metadata(&p).is_err() && fs::create_dir_all(&p).is_ok() {
+            let _ = std::os::unix::fs::lchown(&p, Some(u.uid), Some(u.gid));
+        }
+        let home = format!("{r}{}", u.home);
+        if u.uid != 0 && fs::symlink_metadata(&home).is_err() && fs::create_dir_all(&home).is_ok() {
+            let _ = std::os::unix::fs::lchown(&home, Some(u.uid), Some(u.gid));
+        }
+    }
+}
+
+/// The box's name server, at 127.0.0.1:53. The box looks no names up itself (the door does,
+/// for each request through it), so every question gets "no such name" at once: a program
+/// that tries anyway fails in a moment instead of waiting for many seconds.
+fn name_server() {
+    let sock = match std::net::UdpSocket::bind("127.0.0.1:53") {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("nakedboxd: name server: {e}");
+            std::thread::sleep(Duration::from_secs(5));
+            return;
+        }
+    };
+    let mut b = [0u8; 1500];
+    loop {
+        let Ok((n, from)) = sock.recv_from(&mut b) else { continue };
+        if let Some(r) = no_such_name(&b[..n]) {
+            let _ = sock.send_to(&r, from);
+        }
+    }
+}
+
+/// The answer "no such name" (NXDOMAIN) to a DNS question. Not "refused": musl's resolver
+/// (Alpine) ignores that answer and waits for its time-out.
+fn no_such_name(q: &[u8]) -> Option<Vec<u8>> {
+    if q.len() < 12 || q[2] & 0x80 != 0 {
+        return None;
+    }
+    let qd = u16::from_be_bytes([q[4], q[5]]);
+    // the first question: a name, then its type and class
+    let mut i = 12;
+    if qd > 0 {
+        loop {
+            let l = *q.get(i)? as usize;
+            i += 1;
+            if l == 0 {
+                break;
+            }
+            if l & 0xc0 != 0 {
+                return None;
+            }
+            i += l;
+        }
+        i += 4;
+        if i > q.len() {
+            return None;
+        }
+    }
+    let mut r = Vec::with_capacity(i);
+    r.extend_from_slice(&q[..2]);
+    r.push(0x80 | (q[2] & 0x79));
+    r.push(0x83);
+    r.extend_from_slice(&u16::from(qd > 0).to_be_bytes());
+    r.extend_from_slice(&[0; 6]);
+    r.extend_from_slice(&q[12..i]);
+    Some(r)
+}
+
+/// An image box's console: a root shell for you, in the agent's view of the box.
+fn console() -> i32 {
+    let img = ns::image().unwrap_or_default();
+    let Some((f, _)) = ns::open() else {
+        eprintln!("nakedboxd: the agent's view of the box is not ready");
+        return 1;
+    };
+    let r = ns::ROOT;
+    let shell = if Path::new(&format!("{r}/bin/bash")).exists() { "/bin/bash" } else { "/bin/sh" };
+    let wd = if img.workdir.is_empty() { "/work".to_string() } else { img.workdir.clone() };
+    let term = std::env::var("TERM").ok().filter(|t| !t.is_empty() && t != "linux" && t != "vt102").unwrap_or_else(|| "xterm-256color".into());
+    let mut c = Command::new(shell);
+    c.arg("-i").env_clear();
+    let proxy = read_env_file();
+    c.envs(image_env(&img, proxy.iter().any(|(k, _)| k == "https_proxy"), true));
+    c.env("HOME", "/root").env("USER", "root").env("LOGNAME", "root").env("TERM", term).env("HOSTNAME", hostname());
+    for (k, v) in proxy {
+        c.env(k, v);
+    }
+    if let Err(e) = ns::enter(&f) {
+        eprintln!("nakedboxd: {e}");
+        return 1;
+    }
+    let _ = std::env::set_current_dir(&wd).or_else(|_| std::env::set_current_dir("/"));
+    let e = c.exec();
+    eprintln!("nakedboxd: {shell}: {e}");
+    1
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
-    if args.len() > 1 && args[1].starts_with("--helper-") {
+    let a1 = args.get(1).map(|s| s.as_str()).unwrap_or("");
+    if a1.starts_with("--helper-") {
         std::process::exit(helper(&args));
     }
-    if args.iter().any(|a| a == "--version") {
-        println!("nakedboxd {VERSION}");
-        return;
+    match a1 {
+        "--version" => {
+            println!("nakedboxd {VERSION}");
+            return;
+        }
+        "--setup-ns" => {
+            let image = args.get(2).map(|s| s == "image").unwrap_or(false);
+            if image {
+                prepare_image_root();
+            }
+            match ns::setup(image) {
+                Ok(()) => std::process::exit(0),
+                Err(e) => {
+                    eprintln!("nakedboxd: {e}");
+                    std::process::exit(1);
+                }
+            }
+        }
+        "--build" if args.len() >= 4 => std::process::exit(unpack::build(&args[2], &args[3])),
+        "--console" => std::process::exit(console()),
+        "--dns" => {
+            name_server();
+            std::process::exit(1);
+        }
+        _ => {}
     }
     let dev = args.get(1).cloned().unwrap_or_else(|| "/dev/ttyS1".into());
     let port = match OpenOptions::new().read(true).write(true).custom_flags(libc::O_NOCTTY).open(&dev) {
@@ -1273,31 +1197,75 @@ fn main() {
         }
     };
     make_raw(port.as_raw_fd());
+    let image = if image_box() { ns::image() } else { None };
+    let on_disk = fs::read_to_string("/run/disk").map(|s| s.trim() == "disk").unwrap_or(false);
+    let (snaps, agent, workdir, shell, allow_root) = match &image {
+        Some(img) => {
+            let (total, _) = disk_size(DISK);
+            // copies may use a quarter of the box's disk (256 MB to 8 GB)
+            let cap = ((total / 4) as usize).clamp(256 << 20, 8 << 30);
+            let lay = Layout {
+                walk: UPPER.into(),
+                view: ns::ROOT.into(),
+                lower: Some(LOWER.into()),
+                store: Some(PathBuf::from(COPIES)),
+            };
+            let mut s = Snaps::new(cap, false, lay);
+            s.load_cache(Path::new(WALK_CACHE));
+            let u = ns::user(ns::ROOT, &img.user);
+            let wd = if img.workdir.is_empty() { "/work".to_string() } else { img.workdir.clone() };
+            let sh = if Path::new(&format!("{}/bin/bash", ns::ROOT)).exists() { "/bin/bash" } else { "/bin/sh" };
+            (s, u, wd, (sh.to_string(), false), true)
+        }
+        None => {
+            let root = cmdline_has("nb.root=1");
+            let lay = Layout::default();
+            let agent = ns::User { name: "agent".into(), uid: AGENT_UID, gid: AGENT_GID, groups: vec![], home: "/home/agent".into() };
+            (Snaps::new(store_cap(), !root, lay), agent, "/work".to_string(), ("/bin/sh".to_string(), true), root)
+        }
+    };
     let st = Arc::new(State {
         out: Mutex::new(port.try_clone().expect("dup port")),
-        snaps: Mutex::new(Snaps::new(store_cap(), !cmdline_has("nb.root=1"))),
+        snaps: Mutex::new(snaps),
         step_lock: Mutex::new(()),
         browser: Mutex::new(None),
         browser_pid: AtomicU32::new(0),
         timeline: Mutex::new(vec![]),
         env: read_env_file(),
-        allow_root: cmdline_has("nb.root=1"),
-        on_disk: fs::read_to_string("/run/disk").map(|s| s.trim() == "disk").unwrap_or(false),
+        allow_root,
+        on_disk,
         started: Instant::now(),
+        ns: ns::open(),
+        image,
+        agent,
+        root_user: ns::User::root(),
+        workdir,
+        shell,
     });
     let t0 = Instant::now();
     let files = {
         let mut s = st.snaps.lock().unwrap();
         let t = s.take("boot", 0, "");
         s.last_post = Some(t.clone());
+        if st.image.is_some() {
+            // copies left from before that no file needs any more
+            s.gc();
+            if st.on_disk {
+                s.save_cache(Path::new(WALK_CACHE));
+            }
+        }
         t.len()
     };
-    st.send(&json!({
+    let mut ready = json!({
         "event": "ready", "version": VERSION, "uptime_ms": uptime_ms(),
         "boot_snapshot_ms": t0.elapsed().as_millis() as u64, "files": files,
         "network": fs::read_to_string("/run/net").unwrap_or_default().trim(),
-        "root_allowed": st.allow_root,
-    }));
+        "root_allowed": st.allow_root, "arch": arch(), "work_folder": st.workdir,
+    });
+    if let Some(img) = &st.image {
+        ready["image"] = json!({"name": img.name, "digest": img.digest, "user": st.agent.name, "os": os_name()});
+    }
+    st.send(&ready);
     st.note(json!({"op":"boot","files":files}));
     let mut rd = BufReader::with_capacity(1 << 20, port);
     let mut line = Vec::new();
@@ -1349,5 +1317,67 @@ fn main() {
             };
             st.send(&v);
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn img(env: &[(&str, &str)]) -> ns::Image {
+        ns::Image {
+            name: "node:22".into(),
+            digest: "sha256:0".into(),
+            env: env.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(),
+            workdir: "/work".into(),
+            user: "root".into(),
+        }
+    }
+
+    fn get<'a>(v: &'a [(String, String)], k: &str) -> Option<&'a str> {
+        v.iter().find(|(x, _)| x == k).map(|(_, y)| y.as_str())
+    }
+
+    #[test]
+    fn image_settings_keep_the_images_own() {
+        let v = image_env(&img(&[("PATH", "/opt/bin:/usr/bin"), ("LANG", "de_DE.UTF-8")]), true, true);
+        assert_eq!(get(&v, "PATH"), Some("/opt/bin:/usr/bin"));
+        assert_eq!(get(&v, "LANG"), Some("de_DE.UTF-8"));
+        assert_eq!(get(&v, "PIP_ROOT_USER_ACTION"), Some("ignore"));
+        assert_eq!(get(&v, "NODE_USE_ENV_PROXY"), Some("1"));
+        // no door, no proxy settings
+        let v = image_env(&img(&[]), false, false);
+        assert_eq!(get(&v, "NODE_USE_ENV_PROXY"), None);
+        assert_eq!(get(&v, "PIP_ROOT_USER_ACTION"), None);
+        assert_eq!(get(&v, "PATH"), Some(PATH_IMAGE));
+    }
+
+    #[test]
+    fn node_proxy_warning_is_quiet_only_where_node_takes_the_flag() {
+        let v = image_env(&img(&[("NODE_VERSION", "22.24.0")]), true, true);
+        assert_eq!(get(&v, "NODE_OPTIONS"), Some("--disable-warning=UNDICI-EHPA"));
+        let v = image_env(&img(&[("NODE_VERSION", "24.1.0"), ("NODE_OPTIONS", "--max-old-space-size=512")]), true, true);
+        assert_eq!(get(&v, "NODE_OPTIONS"), Some("--max-old-space-size=512 --disable-warning=UNDICI-EHPA"));
+        // Node 18 would refuse to start with it
+        let v = image_env(&img(&[("NODE_VERSION", "18.20.8")]), true, true);
+        assert_eq!(get(&v, "NODE_OPTIONS"), None);
+        let v = image_env(&img(&[]), true, true);
+        assert_eq!(get(&v, "NODE_OPTIONS"), None);
+    }
+
+    #[test]
+    fn names_get_no_such_name_at_once() {
+        // a question for pypi.org, type A, class IN, with the "recursion desired" bit
+        let mut q = vec![0x12, 0x34, 0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0];
+        q.extend_from_slice(b"\x04pypi\x03org\x00\x00\x01\x00\x01");
+        let r = no_such_name(&q).unwrap();
+        assert_eq!(&r[..2], &[0x12, 0x34]);
+        assert_eq!(r[2], 0x81);
+        assert_eq!(r[3] & 0x0f, 3);
+        assert_eq!(&r[4..6], &[0, 1]);
+        assert_eq!(&r[12..], &q[12..]);
+        // an answer is not a question; a broken name gets nothing
+        assert!(no_such_name(&r).is_none());
+        assert!(no_such_name(&q[..20]).is_none());
     }
 }

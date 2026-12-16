@@ -212,18 +212,22 @@ fn bad(e: String) -> (u16, String) {
 fn api(method: &str, path: &str, b: &Value) -> ApiResult {
     match (method, path) {
         ("GET", "/api/state") => Ok(json!({"host": fleet::host_info(), "boxes": fleet::all_boxes(), "version": env!("CARGO_PKG_VERSION"), "now": flight::now(),
-            "limits": {"cpus": vm::MAX_CPUS, "mem_mb": [vm::MEM_RANGE.0, vm::MEM_RANGE.1], "disk_mb": [vm::DISK_RANGE.0, vm::DISK_RANGE.1], "count": fleet::MAX_COUNT}})),
+            "limits": {"cpus": vm::MAX_CPUS, "mem_mb": [vm::MEM_RANGE.0, vm::MEM_RANGE.1], "disk_mb": [vm::DISK_RANGE.0, vm::DISK_RANGE.1], "count": fleet::MAX_COUNT},
+            "images": crate::images::all().iter().filter_map(|i| i["names"][0].as_str().map(String::from)).collect::<Vec<_>>()})),
         ("POST", "/api/new") => {
+            let image = b["image"].as_str().map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+            let (mem, disk) = if image.is_some() { (vm::IMAGE_MEM, vm::IMAGE_DISK_MB) } else { (256, fleet::DEFAULT_DISK_MB) };
             let req = NewBoxes {
                 prefix: b["name"].as_str().map(|s| s.trim().to_ascii_lowercase()).filter(|s| !s.is_empty()),
                 count: b["count"].as_u64().unwrap_or(1).min(10_000) as u32,
                 cpus: b["cpus"].as_u64().unwrap_or(1).min(1000) as u32,
-                mem: b["mem_mb"].as_u64().unwrap_or(256).min(1 << 20) as u32,
-                disk_mb: b["disk_mb"].as_u64().unwrap_or(fleet::DEFAULT_DISK_MB),
+                mem: b["mem_mb"].as_u64().unwrap_or(mem as u64).min(1 << 20) as u32,
+                disk_mb: b["disk_mb"].as_u64().unwrap_or(disk),
                 net: b["net"].as_bool().unwrap_or(true),
                 root: false,
                 allow: vec![],
                 share: crate::image::home(),
+                image,
             };
             let names = fleet::create(&req).map_err(bad)?;
             let start = names.clone();

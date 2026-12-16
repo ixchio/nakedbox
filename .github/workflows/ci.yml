@@ -7,7 +7,14 @@ on:
 
 jobs:
   test:
-    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Intel/AMD boxes, and ARM boxes (the same kind as Apple silicon Macs)
+          - { os: ubuntu-latest, qemu: qemu-system-x86 }
+          - { os: ubuntu-24.04-arm, qemu: qemu-system-arm }
+    runs-on: ${{ matrix.os }}
     steps:
       # this repository uses SHA-256 object ids, which actions/checkout does not support yet
       - name: checkout
@@ -17,13 +24,19 @@ jobs:
           git remote add origin "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}"
           git fetch -q --depth 1 origin "${{ github.sha }}"
           git checkout -q FETCH_HEAD
-      - name: qemu with hardware speedup
+      - name: qemu with hardware speedup (when the runner has it)
         run: |
-          sudo apt-get update && sudo apt-get install -y qemu-system-x86
-          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
-          sudo udevadm control --reload-rules && sudo udevadm trigger --name-match=kvm
+          sudo apt-get update && sudo apt-get install -y ${{ matrix.qemu }}
+          if [ -e /dev/kvm ]; then
+            echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+            sudo udevadm control --reload-rules && sudo udevadm trigger --name-match=kvm
+          else
+            echo "no /dev/kvm on this runner: boxes are emulated"
+          fi
       - run: cargo test --release --locked
+      - run: cd guest && cargo test --release --locked
       - run: cargo build --release --locked
+      - run: ls -l target/release/nakedbox
       - run: ./target/release/nakedbox doctor
       - run: ./target/release/nakedbox run 'uname -a; nakedeye --version'
       - name: agent checks (MCP), including real websites
@@ -32,10 +45,22 @@ jobs:
         run: python3 tests/e2e_mcp.py target/release/nakedbox
       - name: many boxes, sizes, agents and the panel
         run: python3 tests/e2e_fleet.py target/release/nakedbox
+      - name: images, with real pip, npm and uv installs
+        env:
+          NB_TEST_GHCR: "1"
+        run: python3 tests/e2e_image.py target/release/nakedbox
+      - name: how fast an image box starts and installs
+        run: |
+          ./target/release/nakedbox rm --all || true
+          time ./target/release/nakedbox pull python:3.12
+          TIMEFORMAT='python:3.12 box, start + one command + stop: %R s'
+          for i in 1 2 3; do time ./target/release/nakedbox run --image python:3.12 'python3 -c "print(42)"'; done
+          ./target/release/nakedbox run --image python:3.12 'time pip install -q requests && python3 -c "import requests; print(requests.__version__)"'
       - name: how many boxes fit on this runner
         run: ./target/release/nakedbox bench
       - name: same checks without hardware speedup
         run: |
+          [ -e /dev/kvm ] || { echo "this runner has no hardware speedup: the checks above were already emulated"; exit 0; }
           sudo chmod 000 /dev/kvm
           ./target/release/nakedbox doctor
           python3 tests/e2e_mcp.py target/release/nakedbox
