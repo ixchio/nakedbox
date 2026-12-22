@@ -20,7 +20,7 @@ mod unpack;
 
 use serde_json::{json, Value};
 use snap::{Changes, Layout, Snaps, Tree, KEEP_STEPS};
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::ffi::CString;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read, Write};
@@ -62,10 +62,15 @@ fn uptime_ms() -> u64 {
     ticks() * 10
 }
 
-fn proc_start(pid: u32) -> Option<u64> {
+/// When a program started, if any of it still runs. (One that has ended stays in the list until
+/// its parent asks how it went, and its first thread can end before the others.)
+fn alive_since(pid: u32) -> Option<u64> {
     let s = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-    let rest = &s[s.rfind(')')? + 2..];
-    rest.split_whitespace().nth(19)?.parse().ok()
+    let f: Vec<&str> = s[s.rfind(')')? + 2..].split_whitespace().collect();
+    if matches!(*f.first()?, "Z" | "X") && f.get(17)?.parse::<u64>().ok()? <= 1 {
+        return None;
+    }
+    f.get(19)?.parse().ok()
 }
 
 fn read_env_file() -> Vec<(String, String)> {
@@ -609,15 +614,15 @@ fn op_write(st: &State, r: &Value) -> Result<Value, String> {
     })
 }
 
-/// The agent's programs, but for those in `known`: everything living in its view of the box
-/// (the browser and the box's own machinery live outside it).
-fn agent_pids(st: &State, known: &HashSet<u32>) -> Vec<(u32, u64)> {
+/// The agent's programs that run, but for those in `known`: everything living in its view of
+/// the box (the browser and the box's own machinery live outside it).
+fn agent_pids(st: &State, known: &HashMap<u32, u64>) -> Vec<(u32, u64)> {
     let me = std::process::id();
     let mut v = vec![];
     if let Ok(rd) = fs::read_dir("/proc") {
         for e in rd.flatten() {
             let Some(pid) = e.file_name().to_str().and_then(|s| s.parse::<u32>().ok()) else { continue };
-            if pid == me || pid == 1 || known.contains(&pid) {
+            if pid == me || pid == 1 || known.contains_key(&pid) {
                 continue;
             }
             let mine = match &st.ns {
@@ -625,7 +630,7 @@ fn agent_pids(st: &State, known: &HashSet<u32>) -> Vec<(u32, u64)> {
                 None => fs::metadata(format!("/proc/{pid}")).map(|m| m.uid() == AGENT_UID).unwrap_or(false),
             };
             if mine {
-                if let Some(t) = proc_start(pid) {
+                if let Some(t) = alive_since(pid) {
                     v.push((pid, t));
                 }
             }
@@ -634,26 +639,38 @@ fn agent_pids(st: &State, known: &HashSet<u32>) -> Vec<(u32, u64)> {
     v
 }
 
-/// Stop the agent's programs that started at `t` or later. One that starts copies of itself
-/// all the time is faster than any single look at the list, so they are all held still first,
-/// until a look finds nobody new, and only then ended.
+/// Stop the agent's programs that started at `t` or later, and come back when they are gone: one
+/// on its way out could still finish a write, over a file that was just put back.
+///
+/// One that starts copies of itself all the time is faster than any single look at the list. So
+/// they are all held still first, until a look finds nobody new, and only then ended. A copy that
+/// was in the making just then is found by the next round.
 fn kill_after(st: &State, t: u64) -> usize {
     let bpid = st.browser_pid.load(Ordering::SeqCst);
-    let mut held = HashSet::new();
-    for _ in 0..100 {
-        let new: Vec<u32> = agent_pids(st, &held).into_iter().filter(|(pid, start)| *start >= t && *pid != bpid).map(|(pid, _)| pid).collect();
-        if new.is_empty() {
-            break;
+    let until = Instant::now() + Duration::from_secs(10);
+    let mut ended: HashMap<u32, u64> = HashMap::new();
+    loop {
+        let mut held = HashMap::new();
+        loop {
+            let new: Vec<_> = agent_pids(st, &held).into_iter().filter(|(pid, start)| *start >= t && *pid != bpid).collect();
+            if new.is_empty() || Instant::now() > until {
+                break;
+            }
+            for (pid, start) in new {
+                unsafe { libc::kill(pid as i32, libc::SIGSTOP) };
+                held.insert(pid, start);
+            }
         }
-        for pid in new {
-            unsafe { libc::kill(pid as i32, libc::SIGSTOP) };
-            held.insert(pid);
+        for pid in held.keys() {
+            unsafe { libc::kill(*pid as i32, libc::SIGKILL) };
         }
+        let quiet = held.is_empty();
+        ended.extend(held);
+        if (quiet && ended.iter().all(|(pid, start)| alive_since(*pid) != Some(*start))) || Instant::now() > until {
+            return ended.len();
+        }
+        std::thread::sleep(Duration::from_millis(1));
     }
-    for pid in &held {
-        unsafe { libc::kill(*pid as i32, libc::SIGKILL) };
-    }
-    held.len()
 }
 
 /// A script that starts itself over and over fills the box with programs until nothing new can
@@ -684,9 +701,6 @@ fn do_rewind(st: &State, target: Arc<Tree>, t: u64, label: &str) -> Result<Value
     let _g = st.step_lock.lock().unwrap();
     let t0 = Instant::now();
     let killed = kill_after(st, t);
-    if killed > 0 {
-        std::thread::sleep(Duration::from_millis(30));
-    }
     let mut s = st.snaps.lock().unwrap();
     let before = s.walk();
     let (restored, removed, failed) = s.restore(&target);
@@ -1382,6 +1396,28 @@ mod tests {
 
     fn get<'a>(v: &'a [(String, String)], k: &str) -> Option<&'a str> {
         v.iter().find(|(x, _)| x == k).map(|(_, y)| y.as_str())
+    }
+
+    #[test]
+    fn a_program_that_ended_does_not_count_as_running() {
+        assert!(alive_since(std::process::id()).is_some());
+        let mut c = Command::new("sleep").arg("60").spawn().unwrap();
+        let started = alive_since(c.id());
+        assert!(started.is_some());
+        // held still is not gone
+        unsafe { libc::kill(c.id() as i32, libc::SIGSTOP) };
+        std::thread::sleep(Duration::from_millis(50));
+        assert_eq!(alive_since(c.id()), started);
+        // ended, and still in the list because nobody has asked how it went
+        unsafe { libc::kill(c.id() as i32, libc::SIGKILL) };
+        let t0 = Instant::now();
+        while alive_since(c.id()).is_some() && t0.elapsed() < Duration::from_secs(10) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(fs::metadata(format!("/proc/{}", c.id())).is_ok());
+        assert_eq!(alive_since(c.id()), None);
+        c.wait().unwrap();
+        assert_eq!(alive_since(c.id()), None);
     }
 
     #[test]

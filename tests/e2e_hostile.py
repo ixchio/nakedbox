@@ -560,13 +560,17 @@ def inside(p):
     m.tool("undo")
     text, err = m.tool("run", command="ls /work; echo room > /work/room && cat /work/room")
     p.check("fill" not in text.split("exit code")[0].replace("/work/fill", "") and "room" in text, "and undo gives the room back", text)
-    m.tool("run", command="b() { b | b & }; b; sleep 2; echo", timeout_seconds=10)
+    bomb = "b() { b | b & }; b; sleep 2; echo"
+    m.tool("run", command=bomb, timeout_seconds=10)
     alive("a fork bomb does not stop the box")
-    m.tool("run", command="b() { b | b & }; b; sleep 2; echo", timeout_seconds=10)
+    # (programs with memory of their own: now, and a second later, when one that was missed would have filled the box again)
+    count = "n() { cat /proc/[0-9]*/status 2>/dev/null | grep -c '^VmSize'; }; echo programs: $(n); sleep 1; echo programs: $(n)"
+    before = [int(x) for x in re.findall(r"programs: (\d+)", m.tool("run", command=count)[0])]
+    m.tool("run", command=bomb, timeout_seconds=10)
     m.tool("undo")
-    text, err = m.tool("run", command="echo left: $(ls /proc | grep -c '^[0-9]')")
-    left = re.search(r"left: (\d+)", text)
-    p.check(left and int(left.group(1)) < 150, "and undo ends one that is still going", text)
+    text, err = m.tool("run", command=count)
+    after = [int(x) for x in re.findall(r"programs: (\d+)", text)]
+    p.check(len(before) == len(after) == 2 and max(after) <= max(before) + 2, "and undo ends one that is still going, at once and for good", f"before {before}, after {after}\n{text}")
     text, err = m.tool("reset")
     text, err = m.tool("run", command="ls /work | wc -l; ps | wc -l")
     p.check(not err and text.splitlines()[1].strip() == "0", "and reset ends all of it", text)
