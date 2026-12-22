@@ -7,7 +7,10 @@ mod flight;
 mod http;
 mod image;
 mod images;
+mod jail;
 mod mcp;
+#[path = "../guest/src/mux.rs"]
+mod mux;
 mod oci;
 mod panel;
 mod proxy;
@@ -134,6 +137,8 @@ OPTIONS
   --disk SIZE              its own disk, sparse (default: in memory for plain
                            throwaway boxes, 16G with an image, 2G for boxes you make)
   --no-net                 no network at all
+  --only SITE[,SITE...]    the box reaches these sites and nothing else
+                           (pypi.org, *.pythonhosted.org, example.com:443)
   --allow HOST[:PORT]      let the box reach this blocked host (e.g. localhost:3000)
   --root                   let the agent run commands as root (image boxes: the
                            image's own user, root unless the image says otherwise)
@@ -177,6 +182,8 @@ fn doctor(o: &Opts) -> i32 {
                 },
         }
     );
+    let (wall_ok, wall) = jail::report(o.verbose);
+    println!("  second wall: {wall}");
     print!("  test boot: ");
     match BoxVm::boot(o) {
         Ok(b) => {
@@ -201,7 +208,10 @@ fn doctor(o: &Opts) -> i32 {
                 }
             }
             b.stop();
-            if web_ok {
+            if !wall_ok {
+                println!("\nThe box works, but the second wall around QEMU is not complete here (see above).");
+                println!("Hook it up with:  claude mcp add nakedbox -- nakedbox mcp");
+            } else if web_ok {
                 println!("\nAll good. Hook it up with:  claude mcp add nakedbox -- nakedbox mcp");
             } else {
                 println!("\nThe box works, but it could not reach the web from here (no internet, or a proxy or firewall in the way).");
@@ -254,13 +264,26 @@ fn size_arg(flag: &str, v: &str) -> u64 {
     })
 }
 
+/// Every connection of a box is a few open files here, and systems start a program with room
+/// for 256 (macOS) or 1024 (Linux) of them unless it asks for more.
+fn room_for_files() {
+    unsafe {
+        let mut l: libc::rlimit = std::mem::zeroed();
+        if libc::getrlimit(libc::RLIMIT_NOFILE, &mut l) == 0 {
+            let want = l.rlim_max.min(10240);
+            if l.rlim_cur < want {
+                l.rlim_cur = want;
+                libc::setrlimit(libc::RLIMIT_NOFILE, &l);
+            }
+        }
+    }
+}
+
 fn main() {
+    room_for_files();
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(|s| s.as_str()) {
-        Some("__proxy") => {
-            proxy::conn(args.get(1).map(|s| s.as_str()).unwrap_or("/tmp"));
-            return;
-        }
+        Some("__jailprobe") => std::process::exit(jail::probe_main(&args[1..])),
         Some("__box") => std::process::exit(fleet::owner_main(args.get(1).map(|s| s.as_str()).unwrap_or(""))),
         _ => {}
     }
@@ -291,6 +314,17 @@ fn main() {
         match a.as_str() {
             "--no-net" | "--offline" => o.net = false,
             "--allow" => o.allow.push(val()),
+            "--only" => {
+                for site in val().split(',').filter(|x| !x.trim().is_empty()) {
+                    match vm::site_entry(site) {
+                        Ok(x) => o.only.push(x),
+                        Err(e) => {
+                            eprintln!("nakedbox: --only {site}: {e}");
+                            std::process::exit(2)
+                        }
+                    }
+                }
+            }
             "--mem" | "--memory" | "--ram" => {
                 o.mem = size_arg(a, &val()).min(u32::MAX as u64) as u32;
                 o.mem_set = true;

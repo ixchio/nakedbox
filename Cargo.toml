@@ -1,6 +1,6 @@
 [package]
 name = "nakedbox"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2021"
 description = "Tiny computers for AI agents: a 64-bit Linux box that boots in a second, runs any Docker image (Python, Node, pip, npm) without Docker, and rewinds every step"
 license = "MIT"
@@ -14,7 +14,7 @@ libc = "0.2"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
 webpki-roots = "1"
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
-ruzstd = { version = "0.8", default-features = false, features = ["std"] }
+ruzstd = { version = "0.9.1", default-features = false, features = ["std"] }
 ring = "0.17"
 rustls-webpki = { version = "0.103", default-features = false, features = ["std", "ring"] }
 

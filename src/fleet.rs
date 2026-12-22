@@ -77,6 +77,9 @@ fn log(msg: &str) {
 pub struct Lock(#[allow(dead_code)] File);
 
 pub fn try_lock(name: &str) -> Option<Lock> {
+    if !valid_name(name) {
+        return None;
+    }
     let base = vm::run_base_ready().ok()?;
     let f = OpenOptions::new().create(true).truncate(false).write(true).open(base.join(format!("{name}.lock"))).ok()?;
     if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
@@ -101,6 +104,8 @@ pub struct Spec {
     pub net: bool,
     pub root: bool,
     pub allow: Vec<String>,
+    /// when not empty: the only sites this box may reach
+    pub only: Vec<String>,
     pub share: PathBuf,
     pub created: f64,
     /// the image it works in (as asked for) and the exact one it was made from
@@ -111,7 +116,7 @@ pub struct Spec {
 impl Spec {
     pub fn to_json(&self) -> Value {
         json!({"name": self.name, "cpus": self.cpus, "mem_mb": self.mem, "disk_mb": self.disk_mb, "net": self.net,
-               "root": self.root, "allow": self.allow, "share": self.share, "created": self.created,
+               "root": self.root, "allow": self.allow, "only": self.only, "share": self.share, "created": self.created,
                "image": self.image, "image_digest": self.image_digest})
     }
 
@@ -124,6 +129,7 @@ impl Spec {
             net: v["net"].as_bool().unwrap_or(true),
             root: v["root"].as_bool().unwrap_or(false),
             allow: v["allow"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default(),
+            only: v["only"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default(),
             share: v["share"].as_str().map(PathBuf::from).unwrap_or_else(crate::image::home),
             created: v["created"].as_f64().unwrap_or(0.0),
             image: v["image"].as_str().map(String::from),
@@ -145,6 +151,7 @@ impl Spec {
             net: self.net,
             root: self.root,
             allow: self.allow.clone(),
+            only: self.only.clone(),
             share: self.share.clone(),
             image: self.image.clone(),
             image_digest: self.image_digest.clone(),
@@ -174,6 +181,9 @@ pub fn sizes_text(cpus: u32, mem: u32, disk_mb: u64) -> String {
 }
 
 pub fn load(name: &str) -> Result<Spec, String> {
+    if !valid_name(name) {
+        return Err(format!("there is no box called {name} (see nakedbox ls)"));
+    }
     let p = box_dir(name).join("box.json");
     let s = fs::read_to_string(&p).map_err(|_| format!("there is no box called {name} (see nakedbox ls)"))?;
     let v: Value = serde_json::from_str(&s).map_err(|e| format!("{}: {e}", p.display()))?;
@@ -182,6 +192,7 @@ pub fn load(name: &str) -> Result<Spec, String> {
 
 fn save(s: &Spec) -> Result<(), String> {
     let d = box_dir(&s.name);
+    crate::image::private_dir(&boxes_dir()).map_err(|e| format!("{}: {e}", boxes_dir().display()))?;
     fs::create_dir_all(&d).map_err(|e| format!("{}: {e}", d.display()))?;
     let tmp = d.join("box.json.tmp");
     fs::write(&tmp, serde_json::to_string_pretty(&s.to_json()).unwrap_or_default()).map_err(|e| e.to_string())?;
@@ -189,7 +200,7 @@ fn save(s: &Spec) -> Result<(), String> {
 }
 
 pub fn is_registered(name: &str) -> bool {
-    box_dir(name).join("box.json").is_file()
+    valid_name(name) && box_dir(name).join("box.json").is_file()
 }
 
 /// Names of the boxes you made, in a natural order (box-2 before box-10).
@@ -248,6 +259,7 @@ pub fn host_mem_mb() -> (f64, f64) {
 }
 
 /// CPU time a process has used, in seconds.
+#[cfg_attr(target_os = "macos", allow(deprecated))] // libc would rather have us add a crate for the clock's unit
 pub fn proc_cpu_seconds(pid: u32) -> Option<f64> {
     #[cfg(target_os = "linux")]
     {
@@ -268,10 +280,7 @@ pub fn proc_cpu_seconds(pid: u32) -> Option<f64> {
             return None;
         }
         let mut tb = libc::mach_timebase_info { numer: 0, denom: 0 };
-        #[allow(deprecated)]
-        unsafe {
-            libc::mach_timebase_info(&mut tb)
-        };
+        unsafe { libc::mach_timebase_info(&mut tb) };
         let ticks = (info.pti_total_user + info.pti_total_system) as f64;
         Some(ticks * tb.numer.max(1) as f64 / tb.denom.max(1) as f64 / 1e9)
     }
@@ -428,7 +437,7 @@ impl Shared {
         let mut v = json!({
             "name": self.name, "kind": self.kind, "pid": std::process::id(),
             "cpus": spec["cpus"], "mem_mb": spec["mem_mb"], "disk_mb": spec["disk_mb"],
-            "net": spec["net"], "root": spec["root"], "allow": spec["allow"], "image": spec["image"],
+            "net": spec["net"], "root": spec["root"], "allow": spec["allow"], "only": spec["only"], "image": spec["image"],
             "cpu_pct": r1(u.cpu_pct), "mem_used_mb": r1(u.mem_mb), "disk_used_mb": r1(u.disk_used_mb),
             "client": self.client.lock().unwrap().clone(),
             "error": self.error.lock().unwrap().clone(),
@@ -450,6 +459,8 @@ impl Shared {
             }
             v["boot_ms"] = json!(vm.boot_ms);
             v["accel"] = json!(vm.accel);
+            // ports of the box opened on this computer: [here, in the box]
+            v["ports"] = json!(vm.ports().iter().map(|(h, b)| json!([h, b])).collect::<Vec<_>>());
             v["up_s"] = json!(r1(flight::now() - vm.started_at));
             v["calls"] = json!(a.calls);
             v["last"] = json!(a.last);
@@ -631,12 +642,10 @@ fn ctl_op(sh: &Arc<Shared>, req: &Value) -> Result<Value, String> {
             }
             Ok(json!({}))
         }
-        "monitor" => {
-            let cmd = req["cmd"].as_str().unwrap_or("");
-            if !(cmd.starts_with("hostfwd_add ") || cmd.starts_with("hostfwd_remove ")) || cmd.chars().any(|c| c.is_control()) {
-                return Err("only port forwarding can be changed here".into());
-            }
-            Ok(json!({"out": sh.vm()?.monitor(cmd)?}))
+        "expose" => {
+            let port = req["port"].as_u64().filter(|p| (1..=65535).contains(p)).ok_or("port must be a number from 1 to 65535")? as u16;
+            let host_port = req["host_port"].as_u64().filter(|p| *p <= 65535).unwrap_or(0) as u16;
+            Ok(json!({"host_port": sh.vm()?.expose(port, host_port)?}))
         }
         other => Err(format!("unknown request {other}")),
     }
@@ -645,6 +654,10 @@ fn ctl_op(sh: &Arc<Shared>, req: &Value) -> Result<Value, String> {
 // ------------------------------------------------------------------ talking to a box
 
 pub fn ctl(name: &str, req: &Value, timeout: Duration) -> Result<Value, String> {
+    // (a name becomes a path: ../something is not a name)
+    if !valid_name(name) {
+        return Err(format!("there is no box called {name}"));
+    }
     let mut s = UnixStream::connect(sock_path(name)).map_err(|_| format!("box {name} is not running"))?;
     s.set_read_timeout(Some(timeout)).ok();
     s.set_write_timeout(Some(Duration::from_secs(30))).ok();
@@ -700,7 +713,7 @@ pub fn all_boxes() -> Vec<Value> {
                 let used = spec.disk_path().map(|p| allocated_mb(&p)).unwrap_or(0.0);
                 out.push(json!({
                     "name": name, "kind": "box", "state": if in_use(&name) { "starting" } else { "stopped" },
-                    "cpus": spec.cpus, "mem_mb": spec.mem, "disk_mb": spec.disk_mb, "net": spec.net, "root": spec.root, "allow": spec.allow,
+                    "cpus": spec.cpus, "mem_mb": spec.mem, "disk_mb": spec.disk_mb, "net": spec.net, "root": spec.root, "allow": spec.allow, "only": spec.only,
                     "image": spec.image,
                     "disk_used_mb": (used * 10.0).round() / 10.0, "error": last_log_error(&name).unwrap_or_default(),
                 }));
@@ -808,7 +821,7 @@ pub fn owner_main(name: &str) -> i32 {
         }
     };
     *sh.flight.lock().unwrap() = Some(Flight::new(json!({
-        "box": name, "client": "nakedbox box", "version": env!("CARGO_PKG_VERSION"), "network": spec.net, "allow": spec.allow,
+        "box": name, "client": "nakedbox box", "version": env!("CARGO_PKG_VERSION"), "network": spec.net, "allow": spec.allow, "only": spec.only,
         "cpus": spec.cpus, "mem_mb": spec.mem, "disk_mb": spec.disk_mb,
     })));
     sh.record(json!({"tool":"boot","what": format!("box {name} ({}, {})", vm.accel, spec.sizes()),"ms": vm.boot_ms,"ok": true,
@@ -979,6 +992,7 @@ pub struct NewBoxes {
     pub net: bool,
     pub root: bool,
     pub allow: Vec<String>,
+    pub only: Vec<String>,
     pub share: PathBuf,
     pub image: Option<String>,
 }
@@ -1051,6 +1065,7 @@ pub fn create(req: &NewBoxes) -> Result<Vec<String>, String> {
             net: req.net,
             root: req.root,
             allow: req.allow.clone(),
+            only: req.only.clone(),
             share: share.clone(),
             created: flight::now(),
             image: image.clone(),
@@ -1183,7 +1198,7 @@ fn ago(t: f64) -> String {
 }
 
 fn cut(s: &str, n: usize) -> String {
-    let one = s.replace('\n', " ");
+    let one = flight::plain(s).replace('\n', " ");
     if one.chars().count() > n {
         format!("{}…", one.chars().take(n.saturating_sub(1)).collect::<String>())
     } else {
@@ -1260,6 +1275,7 @@ pub fn ls(as_json: bool) -> i32 {
                 last = format!("{} ({})", cut(l, 40), ago(b["last_t"].as_f64().unwrap_or(0.0)));
             }
             if let Some(c) = b["client"].as_str().filter(|c| !c.is_empty()) {
+                let c = cut(c, 40);
                 last = if last.is_empty() { format!("used by {c}") } else { format!("{last} · {c}") };
             }
         } else if let Some(e) = b["error"].as_str().filter(|e| !e.is_empty()) {
@@ -1340,6 +1356,7 @@ pub fn cmd_new(o: &Opts, a: &NewArgs) -> i32 {
         net: o.net,
         root: o.root,
         allow: o.allow.clone(),
+        only: o.only.clone(),
         share: o.share.clone(),
         image: o.image.clone(),
     };
@@ -1567,27 +1584,16 @@ pub fn cmd_expose(pos: &[String]) -> i32 {
         eprintln!("usage: nakedbox expose NAME PORT [YOUR_PORT]   e.g. nakedbox expose web 8000");
         return 2;
     };
-    let hp = match pos.get(2).and_then(|p| p.parse::<u16>().ok()) {
-        Some(p) => p,
-        None => match std::net::TcpListener::bind("127.0.0.1:0").and_then(|l| l.local_addr()) {
-            Ok(a) => a.port(),
-            Err(e) => {
-                eprintln!("nakedbox: {e}");
-                return 1;
-            }
-        },
-    };
-    match ctl(name, &json!({"op":"monitor","cmd": format!("hostfwd_add n0 tcp:127.0.0.1:{hp}-10.0.2.15:{port}")}), Duration::from_secs(10)) {
-        Ok(v) if v["out"].as_str().unwrap_or("").is_empty() => {
-            println!("http://127.0.0.1:{hp} on this computer now leads to port {port} in {name} (the program there must listen on 0.0.0.0).");
+    // (no port of yours given: any free one)
+    let want = pos.get(2).and_then(|p| p.parse::<u16>().ok()).unwrap_or(0);
+    match ctl(name, &json!({"op":"expose","port":port,"host_port":want}), Duration::from_secs(10)) {
+        Ok(v) => {
+            let hp = v["host_port"].as_u64().unwrap_or(0);
+            println!("http://127.0.0.1:{hp} on this computer now leads to port {port} in {name}.");
             0
         }
-        Ok(v) => {
-            eprintln!("nakedbox: could not open the port: {}", v["out"].as_str().unwrap_or(""));
-            1
-        }
         Err(e) => {
-            eprintln!("nakedbox: {e}");
+            eprintln!("nakedbox: could not open the port: {e}");
             1
         }
     }

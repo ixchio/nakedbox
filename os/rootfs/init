@@ -19,13 +19,14 @@ case "$RATIO" in ''|*[!0-9]*) RATIO=16384;; esac
 CMD=" $CMD "
 MODE=shell
 case "$CMD" in *" nb.mode=agent "*) MODE=agent;; *" nb.mode=tab "*) MODE=tab;; *" nb.mode=box "*) MODE=box;; *" nb.mode=build "*) MODE=build;; esac
-# The line to nakedbox on your computer: a virtio port named nb.agent (the second serial
-# port in the browser tab, which has no virtio).
-AGENT=/dev/ttyS1
+# The lines to nakedbox on your computer, as virtio ports: nb.agent to the brain (the second
+# serial port in the browser tab, which has no virtio), and nb.door, which carries every
+# network connection of the box.
+AGENT=/dev/ttyS1; DOOR=
 for p in /sys/class/virtio-ports/*; do
   [ -r "$p/name" ] || continue
   read -r n < "$p/name"
-  [ "$n" = nb.agent ] && AGENT=/dev/${p##*/}
+  case "$n" in nb.agent) AGENT=/dev/${p##*/};; nb.door) DOOR=/dev/${p##*/};; esac
 done
 # Disks, by the serial number nakedbox gives each: the box's own disk, an image's shared
 # disk (read-only), and, in a builder box, the new image disk.
@@ -65,12 +66,19 @@ echo "${NAME:-nakedbox}" > /proc/sys/kernel/hostname
 ip link set lo up
 : > /etc/nakedbox/env
 NET="off (the box cannot reach any network)"
-if [ -e /sys/class/net/eth0 ]; then
-  # Only the door (10.0.2.100) is reachable: no route out, so a program that ignores the
-  # proxy settings fails at once instead of waiting for a minute.
-  ip link set eth0 up
-  ip addr add 10.0.2.15/24 dev eth0
+LISTEN=
+if [ -n "$DOOR" ]; then
+  # The box has no network card. Its own address (10.0.2.15) and the door's (10.0.2.100) both
+  # live on the loopback: nakedboxd listens at the door's and carries each connection over
+  # nb.door to nakedbox on your computer. There is no route to anywhere else, so a program
+  # that ignores the proxy settings fails at once instead of waiting for a minute.
+  ip addr add 10.0.2.15/32 dev lo
+  # A program that hangs up is forgotten after 1 second, not 60: until then its end still
+  # answers, and nakedboxd cannot tell that nobody waits for that site any more.
+  echo 1 > /proc/sys/net/ipv4/tcp_fin_timeout
   case "$CMD" in *" nb.net=proxy "*)
+    ip addr add 10.0.2.100/32 dev lo
+    LISTEN=listen
     P=http://10.0.2.100:3128
     for k in http_proxy https_proxy HTTP_PROXY HTTPS_PROXY; do echo "$k=$P" >> /etc/nakedbox/env; done
     echo "no_proxy=localhost,127.0.0.1,10.0.2.15" >> /etc/nakedbox/env
@@ -79,7 +87,7 @@ if [ -e /sys/class/net/eth0 ]; then
     # Certificates your computer trusts beyond the public ones (a company proxy that looks
     # inside https): the door hands them over, and the box trusts them too.
     case "$CMD" in *" nb.ca=1 "*)
-      http_proxy=$P wget -q -T 10 -O /run/nb/ca.pem http://nakedbox.invalid/ca.pem 2>/dev/null || { rm -f /run/nb/ca.pem; say "could not get the extra certificates from the door"; };;
+      /sbin/nakedboxd --door-fetch "$DOOR" http://nakedbox.invalid/ca.pem /run/nb/ca.pem || { rm -f /run/nb/ca.pem; say "could not get the extra certificates from the door"; };;
     esac;;
   esac
 fi
@@ -151,6 +159,8 @@ CON=ttyS0
 CON=${CON##* }
 {
   echo "::respawn:/sbin/nakedboxd --dns"
+  # the box's end of its network line
+  [ -n "$DOOR" ] && echo "::respawn:/sbin/nakedboxd --door $DOOR $LISTEN"
   # the brain that agents (and nakedbox on your computer) talk to; not in a shell of your own
   [ $MODE = shell ] || echo "::respawn:/sbin/nakedboxd $AGENT"
   case $MODE in

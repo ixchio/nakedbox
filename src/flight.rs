@@ -36,6 +36,9 @@ pub struct Flight {
     pub path: PathBuf,
 }
 
+/// The most network requests one step of an agent puts into its recording.
+pub const NET_PER_STEP: usize = 200;
+
 /// Reads the door's log of a box's network requests, a little at a time.
 #[derive(Default)]
 pub struct NetTail {
@@ -54,18 +57,26 @@ impl NetTail {
         if f.seek(SeekFrom::Start(self.off)).is_err() {
             return vec![];
         }
-        let mut s = String::new();
-        let _ = f.read_to_string(&mut s);
+        let mut raw = Vec::new();
+        let _ = f.read_to_end(&mut raw);
+        let s = String::from_utf8_lossy(&raw);
         let mut used = 0;
         let mut out = vec![];
+        let mut more = 0u64;
         for line in s.split_inclusive('\n') {
             if !line.ends_with('\n') {
                 break;
             }
             used += line.len();
-            if let Ok(v) = serde_json::from_str::<Value>(line) {
+            if out.len() >= NET_PER_STEP {
+                more += 1;
+            } else if let Ok(v) = serde_json::from_str::<Value>(line) {
                 out.push(v);
             }
+        }
+        // the box decides how many requests it makes: a flood is counted, not kept
+        if more > 0 {
+            out.push(json!({"more": more, "allowed": true}));
         }
         self.off += used as u64;
         out
@@ -79,7 +90,7 @@ impl NetTail {
 impl Flight {
     pub fn new(meta: Value) -> Flight {
         let d = dir();
-        let _ = fs::create_dir_all(&d);
+        let _ = crate::image::private_dir(&d);
         let tag = match meta["box"].as_str() {
             Some(b) => format!("{b}-{}", std::process::id()),
             None => std::process::id().to_string(),
@@ -105,6 +116,9 @@ impl Flight {
 }
 
 pub fn net_line(v: &Value) -> String {
+    if let Some(n) = v["more"].as_u64() {
+        return format!("and {n} more requests (too many to keep; the door's own log has the latest)");
+    }
     let host = v["host"].as_str().unwrap_or("?");
     let port = v["port"].as_u64().unwrap_or(0);
     let what = if v["url"].as_str().map(|u| !u.is_empty()).unwrap_or(false) { v["url"].as_str().unwrap_or("").to_string() } else { format!("{host}:{port}") };
@@ -113,6 +127,20 @@ pub fn net_line(v: &Value) -> String {
     } else {
         format!("BLOCKED {what}: {}", v["reason"].as_str().unwrap_or(""))
     }
+}
+
+/// Text that came out of a box, safe to show in a terminal. Control characters (they can move
+/// the cursor, hide a line, retitle the window or worse) and the ones that reorder text are
+/// replaced with a visible mark.
+pub fn plain(s: &str) -> String {
+    s.chars()
+        .map(|c| match c {
+            '\n' | '\t' => c,
+            '\u{200e}' | '\u{200f}' | '\u{061c}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' => '\u{fffd}',
+            c if c.is_control() => '\u{fffd}',
+            c => c,
+        })
+        .collect()
 }
 
 fn color() -> bool {
@@ -128,7 +156,7 @@ fn paint(c: &str, s: &str) -> String {
 }
 
 fn short(s: &str, n: usize) -> String {
-    let one: String = s.replace('\n', " ⏎ ");
+    let one: String = plain(s).replace('\n', " ⏎ ");
     if one.chars().count() > n {
         format!("{}…", one.chars().take(n - 1).collect::<String>())
     } else {
@@ -183,28 +211,28 @@ pub fn replay(path: Option<&str>) -> i32 {
                 paint("2", &format!("{}  ·  {}", local(t, "%Y-%m-%d %H:%M:%S"), p.display()))
             );
             if let Some(b) = v["box"].as_str() {
-                println!("  box: {b}");
+                println!("  box: {}", short(b, 60));
             }
             if let Some(c) = v["client"].as_str() {
-                println!("  agent: {c}");
+                println!("  agent: {}", short(c, 60));
             }
             println!();
             continue;
         }
         n += 1;
-        let tool = v["tool"].as_str().unwrap_or("?");
+        let tool = short(v["tool"].as_str().unwrap_or("?"), 20);
         let ok = v["ok"] != json!(false);
         let ms = v["ms"].as_u64().unwrap_or(0);
         let what = v["what"].as_str().unwrap_or("");
         let res = v["result"].as_str().unwrap_or("");
         let mark = if ok { paint("32", "✓") } else { paint("31", "✗") };
-        let who = v["who"].as_str().map(|w| format!("  [{w}]")).unwrap_or_default();
+        let who = v["who"].as_str().map(|w| format!("  [{}]", short(w, 60))).unwrap_or_default();
         println!(
             "{} {:>3}  {}  {:<12} {}  {}{}",
             mark,
             n,
             paint("2", &local(t, "%H:%M:%S")),
-            paint("1", tool),
+            paint("1", &tool),
             short(what, 70),
             paint("2", &format!("{ms} ms")),
             paint("2", &who)
@@ -214,7 +242,7 @@ pub fn replay(path: Option<&str>) -> i32 {
         }
         if let Some(c) = v["files"].as_str() {
             if !c.is_empty() && c != "no file changes" {
-                println!("        {}", paint("33", &format!("files: {c}")));
+                println!("        {}", paint("33", &format!("files: {}", short(c, 400))));
             }
         }
         if let Some(a) = v["net"].as_array() {
@@ -232,4 +260,17 @@ pub fn replay(path: Option<&str>) -> i32 {
         println!("(no steps recorded)");
     }
     0
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn text_from_a_box_cannot_drive_the_terminal() {
+        let evil = "ok\u{1b}]0;pwned\u{7}\u{1b}[2J\u{1b}[1A\rfake\u{9b}31m \u{202e}txt.exe\u{202c} fin\u{7f}";
+        let got = super::plain(evil);
+        assert!(got.chars().all(|c| !c.is_control()), "{got:?}");
+        assert!(!got.contains('\u{202e}'));
+        assert!(got.starts_with("ok") && got.contains("fake") && got.contains("fin"));
+        assert_eq!(super::plain("plain text, ünïcode, 日本語\n\ttab"), "plain text, ünïcode, 日本語\n\ttab");
+    }
 }

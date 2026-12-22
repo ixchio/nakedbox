@@ -226,6 +226,7 @@ fn api(method: &str, path: &str, b: &Value) -> ApiResult {
                 net: b["net"].as_bool().unwrap_or(true),
                 root: false,
                 allow: vec![],
+                only: vec![],
                 share: crate::image::home(),
                 image,
             };

@@ -3,6 +3,7 @@
 //! its own changes, on its own disk.
 
 use crate::flatten::{self, Packing};
+use crate::http::Asked;
 use crate::oci::{self, Ref};
 use crate::vm::{self, Opts};
 use serde_json::{json, Value};
@@ -153,14 +154,36 @@ fn mb(b: u64) -> String {
 
 // ------------------------------------------------------------------ pulling
 
+/// Pulling an image leaves at least this much of your disk free.
+const KEEP_FREE_MB: f64 = 512.0;
+
 /// Pull an image and make its shared disk (or find it already made).
 pub fn pull(r: &Ref, o: &Opts) -> Result<Base, String> {
-    fs::create_dir_all(images_dir()).map_err(|e| format!("{}: {e}", images_dir().display()))?;
+    let asked = who_asked(r, o)?;
+    // (an error may hold what the registry said, and is shown in your terminal)
+    download(r, o, &asked).map_err(|e| crate::flight::plain(&e))
+}
+
+/// Whether you asked for an image, or an agent. For an agent the download follows the rules of
+/// its box, although this computer does it: or the name of an image would be a way around them,
+/// to a server on your network or out of a box that has no internet.
+fn who_asked(r: &Ref, o: &Opts) -> Result<Asked, String> {
+    let why = match () {
+        _ if !o.by_agent => return Ok(Asked::You),
+        _ if !o.net => "this box has no internet",
+        _ if !o.only.is_empty() => "this box may only reach the sites that the user chose",
+        _ => return Ok(Asked::Agent(o.allow.clone())),
+    };
+    Err(format!("{} is not on this computer yet, and {why}. The user can download it with: nakedbox pull {}", r.short(), r.full()))
+}
+
+fn download(r: &Ref, o: &Opts, asked: &Asked) -> Result<Base, String> {
+    crate::image::private_dir(&images_dir()).map_err(|e| format!("{}: {e}", images_dir().display()))?;
     let _lock = pull_lock(r)?;
     let say = Say::new(o.progress);
     let t0 = Instant::now();
     say.status(&format!("nakedbox: looking up {} ...", r.short()));
-    let (s, m) = oci::resolve_any(r)?;
+    let (s, m) = oci::resolve_any(r, asked)?;
     if let Some(mut b) = load(&m.digest) {
         set_ref(r, &m.digest)?;
         say.line(&format!("nakedbox: {} is up to date", r.short()));
@@ -182,12 +205,23 @@ pub fn pull(r: &Ref, o: &Opts) -> Result<Base, String> {
 fn make(r: &Ref, o: &Opts, s: &Arc<oci::Session>, m: &oci::Manifest, work: &Path, say: &Say, t0: Instant) -> Result<Base, String> {
     let cfg = oci::config(s, m, work)?;
     // the layers, four at a time
-    let total: u64 = m.layers.iter().map(|l| l.size).sum();
+    let total: u64 = m.layers.iter().fold(0, |n, l| n.saturating_add(l.size));
     let got = Arc::new(AtomicU64::new(0));
     let mut layers: Vec<(PathBuf, Packing)> = vec![];
     for (i, l) in m.layers.iter().enumerate() {
         layers.push((work.join(format!("layer-{i}")), Packing::of(&l.media_type)?));
     }
+    // an image never takes the last of your disk: not its download, and not what it unpacks to
+    let free = crate::fleet::host_disk_free_mb();
+    let room = free - KEEP_FREE_MB;
+    let fits = |what: &str, bytes: u64| {
+        // (0: the system would not say)
+        if free > 0.0 && bytes as f64 / 1048576.0 > room {
+            return Err(format!("{} {what} {}, and your disk has {} free", r.short(), mb(bytes), mb((room.max(0.0) * 1048576.0) as u64)));
+        }
+        Ok(())
+    };
+    fits("is a download of", total)?;
     let via = if m.from.contains("mirror.gcr.io") { " (from Google's Docker Hub mirror)" } else { "" };
     say.line(&format!("nakedbox: pulling {} for {}: {} layers, {}{via}", r.short(), crate::image::OCI_ARCH, m.layers.len(), mb(total)));
     let jobs: Vec<(usize, oci::Layer)> = m.layers.iter().cloned().enumerate().collect();
@@ -201,7 +235,7 @@ fn make(r: &Ref, o: &Opts, s: &Arc<oci::Session>, m: &oci::Manifest, work: &Path
             if !errs.lock().unwrap().is_empty() {
                 break;
             }
-            if let Err(e) = oci::blob(&s, &l.digest, &work.join(format!("layer-{i}")), &got) {
+            if let Err(e) = oci::blob(&s, &l.digest, l.size, &work.join(format!("layer-{i}")), &got) {
                 errs.lock().unwrap().push(e);
             }
         }));
@@ -220,6 +254,8 @@ fn make(r: &Ref, o: &Opts, s: &Arc<oci::Session>, m: &oci::Manifest, work: &Path
     let t_dl = t0.elapsed();
     say.status("  reading the layers ...");
     let tree = flatten::plan(&layers)?;
+    let unpacked: u64 = tree.map.values().fold(0, |n, f| n.saturating_add(f.size));
+    fits("unpacks to", unpacked.saturating_add(total))?;
     let (disk_mb, ratio, files) = tree.disk_plan();
     let dd = digest_dir(&m.digest);
     fs::create_dir_all(&dd).map_err(|e| e.to_string())?;
@@ -230,7 +266,6 @@ fn make(r: &Ref, o: &Opts, s: &Arc<oci::Session>, m: &oci::Manifest, work: &Path
         "name": r.short(), "digest": m.digest, "env": cfg["env"], "workdir": cfg["workdir"], "user": cfg["user"],
         "cmd": cfg["cmd"], "entrypoint": cfg["entrypoint"],
     });
-    let unpacked: u64 = tree.map.values().map(|f| f.size).sum();
     let t1 = Instant::now();
     let built = vm::build_image(o, &part, ratio, |w| {
         flatten::send(&layers, &tree, settings.to_string().as_bytes(), w, work, |sent| {

@@ -2,7 +2,7 @@
 //! the image's index, the manifest for this kind of computer, its settings and its layers,
 //! each checked against its sha256.
 
-use crate::http;
+use crate::http::{self, Asked};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::fs;
@@ -14,6 +14,11 @@ use std::time::Duration;
 
 const MANIFEST_TYPES: &str = "application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, \
 application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json";
+
+/// Manifests and settings are small: registries themselves take no manifest above 4 MB.
+const MAX_JSON: u64 = 4 << 20;
+/// Docker's own limit is 127.
+const MAX_LAYERS: usize = 1000;
 
 /// A name like python:3.12, ghcr.io/owner/tool:v1 or node@sha256:...
 #[derive(Clone, Debug, PartialEq)]
@@ -54,7 +59,7 @@ impl Ref {
         let ok_repo = !repo.is_empty()
             && repo.split('/').all(|c| !c.is_empty() && c.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"._-".contains(&b)));
         let ok_tag = !tag.is_empty() && tag.len() <= 128 && tag.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b));
-        if !ok_repo || !ok_tag {
+        if !ok_repo || !ok_tag || !is_host(&registry) {
             return Err(bad());
         }
         Ok(Ref { registry, repo, tag, digest })
@@ -86,11 +91,25 @@ impl Ref {
     }
 }
 
+/// A host name or address, with a port or without, and nothing else.
+fn is_host(s: &str) -> bool {
+    let (host, port) = match s.rsplit_once(':') {
+        Some((h, p)) if !p.ends_with(']') => (h, Some(p)),
+        _ => (s, None),
+    };
+    let named = match host.strip_prefix('[').and_then(|h| h.strip_suffix(']')) {
+        Some(v6) => v6.parse::<std::net::Ipv6Addr>().is_ok(),
+        None => !host.is_empty() && host.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b)),
+    };
+    named && port.is_none_or(|p| p.parse::<u16>().is_ok())
+}
+
 /// A registry's address for its API.
 fn api_base(host: &str) -> String {
     match host {
         "docker.io" => "https://registry-1.docker.io".into(),
-        h if h.starts_with("localhost") || h.starts_with("127.0.0.1") => format!("http://{h}"),
+        // (this computer only: localhost.example.com is somebody else's)
+        h if matches!(h.split(':').next(), Some("localhost" | "127.0.0.1")) => format!("http://{h}"),
         h => format!("https://{h}"),
     }
 }
@@ -169,23 +188,33 @@ pub struct Session {
     base: String,
     registry: String,
     repo: String,
+    asked: Asked,
     auth: Mutex<Option<String>>,
 }
 
 impl Session {
-    pub fn new(host: &str, registry: &str, repo: &str) -> Session {
-        Session { base: api_base(host), registry: registry.into(), repo: repo.into(), auth: Mutex::new(None) }
+    pub fn new(registry: &str, repo: &str, asked: Asked) -> Session {
+        Session { base: api_base(registry), registry: registry.into(), repo: repo.into(), asked, auth: Mutex::new(None) }
     }
 
     fn login(&self, www: &str) -> Result<(), String> {
-        let creds = credentials(&self.registry);
+        let creds = match self.asked {
+            Asked::You => credentials(&self.registry),
+            Asked::Agent(_) => None,
+        };
         if www.to_ascii_lowercase().starts_with("basic") {
-            let (u, p) = creds.ok_or_else(|| format!("{} needs a login: run docker login {}", self.registry, self.registry))?;
+            let (u, p) = creds.ok_or_else(|| match self.asked {
+                Asked::You => format!("{} needs a login: run docker login {}", self.registry, self.registry),
+                Asked::Agent(_) => format!("{} needs a login, and an agent does not get the user's", self.registry),
+            })?;
             *self.auth.lock().unwrap() = Some(format!("Basic {}", crate::b64(format!("{u}:{p}").as_bytes())));
             return Ok(());
         }
         let ps = challenge_params(www);
         let realm = ps.get("realm").ok_or("the registry asked for a login it did not explain")?;
+        if self.base.starts_with("https://") && !realm.starts_with("https://") {
+            return Err(format!("{} wants the login sent without encryption", self.registry));
+        }
         let mut url = format!("{realm}{}", if realm.contains('?') { "&" } else { "?" });
         if let Some(s) = ps.get("service") {
             url.push_str(&format!("service={}&", enc(s)));
@@ -196,9 +225,9 @@ impl Session {
         if let Some(b) = &basic {
             hs.push(("Authorization", b));
         }
-        let r = http::get(&url, &hs)?;
+        let r = http::get(&url, &hs, &self.asked)?;
         let st = r.status;
-        let body = r.text()?;
+        let body = String::from_utf8_lossy(&r.bytes(MAX_JSON)?).into_owned();
         if st != 200 {
             return Err(format!("could not log in to {} ({st}): {}", self.registry, body.trim().chars().take(200).collect::<String>()));
         }
@@ -220,7 +249,7 @@ impl Session {
             if let Some(a) = accept {
                 hs.push(("Accept", a));
             }
-            let r = http::get(&url, &hs)?;
+            let r = http::get(&url, &hs, &self.asked)?;
             if r.status == 401 && attempt == 0 {
                 let www = r.header("www-authenticate").unwrap_or("").to_string();
                 self.login(&www)?;
@@ -273,12 +302,20 @@ pub struct Manifest {
 
 fn http_err(what: &str, r: http::Response) -> String {
     let st = r.status;
-    let body = r.text().unwrap_or_default();
+    let body = String::from_utf8_lossy(&r.bytes(MAX_JSON).unwrap_or_default()).into_owned();
     let msg = serde_json::from_str::<Value>(&body)
         .ok()
         .and_then(|v| v["errors"][0]["message"].as_str().map(String::from))
         .unwrap_or_else(|| body.trim().chars().take(160).collect());
     format!("{what}: {st} {msg}")
+}
+
+/// The checksum in a digest (sha256: and 64 hex digits, nothing else: it goes into addresses).
+fn sha256_of(digest: &str) -> Result<&str, String> {
+    match digest.strip_prefix("sha256:") {
+        Some(h) if h.len() == 64 && h.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) => Ok(h),
+        _ => Err(format!("{}: only sha256 digests are supported", crate::flight::plain(digest))),
+    }
 }
 
 fn platform_ok(p: &Value) -> bool {
@@ -294,8 +331,7 @@ fn fetch_manifest(s: &Session, reference: &str) -> Result<(String, Value, String
         return Err(if st == 404 { format!("not found ({e})") } else { e });
     }
     let ct = r.header("content-type").unwrap_or("").to_string();
-    let mut body = Vec::new();
-    r.take(16 << 20).read_to_end(&mut body).map_err(|e| e.to_string())?;
+    let body = r.bytes(MAX_JSON)?;
     let digest = format!("sha256:{}", sha256_hex(&body));
     if reference.starts_with("sha256:") && reference != digest {
         return Err(format!("the registry sent a manifest that does not match {reference}"));
@@ -324,15 +360,18 @@ pub fn resolve(s: &Session, r: &Ref) -> Result<Manifest, String> {
             return Err(format!("{} has no version for linux/{} (it has {})", r.short(), crate::image::OCI_ARCH, have.join(", ")));
         };
         let d = m["digest"].as_str().ok_or("index without digests")?.to_string();
+        sha256_of(&d)?;
         (digest, v, ct) = fetch_manifest(s, &d)?;
     }
     if ct.contains("v1+prettyjws") || v["schemaVersion"] == 1 {
         return Err(format!("{} uses an old image format (Docker schema 1) that nakedbox does not read", r.short()));
     }
     let config_digest = v["config"]["digest"].as_str().ok_or("manifest without settings")?.to_string();
-    let layers = v["layers"]
-        .as_array()
-        .ok_or("manifest without layers")?
+    let layers = v["layers"].as_array().ok_or("manifest without layers")?;
+    if layers.len() > MAX_LAYERS {
+        return Err(format!("{} has {} layers, more than any real image", r.short(), layers.len()));
+    }
+    let layers = layers
         .iter()
         .map(|l| Layer {
             digest: l["digest"].as_str().unwrap_or("").to_string(),
@@ -343,9 +382,10 @@ pub fn resolve(s: &Session, r: &Ref) -> Result<Manifest, String> {
     Ok(Manifest { digest, config_digest, layers, from: s.base.clone() })
 }
 
-/// Download a blob to `to`, checking its sha256. `got` counts the bytes as they come.
-pub fn blob(s: &Session, digest: &str, to: &Path, got: &AtomicU64) -> Result<(), String> {
-    let want = digest.strip_prefix("sha256:").ok_or_else(|| format!("{digest}: only sha256 digests are supported"))?;
+/// Download a blob to `to`, checking its sha256, and stopping once more than `max` bytes came
+/// (the size the image promised). `got` counts the bytes as they come.
+pub fn blob(s: &Session, digest: &str, max: u64, to: &Path, got: &AtomicU64) -> Result<(), String> {
+    let want = sha256_of(digest)?;
     let mut last = String::new();
     for attempt in 0..4 {
         if attempt > 0 {
@@ -361,10 +401,16 @@ pub fn blob(s: &Session, digest: &str, to: &Path, got: &AtomicU64) -> Result<(),
             let mut f = fs::File::create(&tmp).map_err(|e| format!("{}: {e}", tmp.display()))?;
             let mut ctx = ring::digest::Context::new(&ring::digest::SHA256);
             let mut buf = vec![0u8; 256 << 10];
+            let mut size = 0u64;
             loop {
                 let n = r.read(&mut buf).map_err(|e| format!("download: {e}"))?;
                 if n == 0 {
                     break;
+                }
+                size += n as u64;
+                if size > max {
+                    let _ = fs::remove_file(&tmp);
+                    return Err(format!("{digest} is bigger than the image said ({max} bytes)"));
                 }
                 ctx.update(&buf[..n]);
                 f.write_all(&buf[..n]).map_err(|e| format!("{}: {e}", tmp.display()))?;
@@ -393,33 +439,41 @@ pub fn blob(s: &Session, digest: &str, to: &Path, got: &AtomicU64) -> Result<(),
 
 /// Where to try: the registry itself; for Docker Hub also Google's copy of it (mirror.gcr.io),
 /// which has no pull limit. NAKEDBOX_MIRROR=host puts your own Docker Hub mirror first.
-pub fn sessions(r: &Ref) -> Vec<Session> {
+pub fn sessions(r: &Ref, asked: &Asked) -> Vec<Session> {
     let mut v = vec![];
     if r.registry == "docker.io" {
         if let Ok(m) = std::env::var("NAKEDBOX_MIRROR") {
             let m = m.trim().trim_start_matches("https://").trim_end_matches('/').to_string();
             if !m.is_empty() {
-                v.push(Session::new(&m, &m, &r.repo));
+                // (you chose this one, so an agent's downloads may use it, wherever it is)
+                let asked = match asked {
+                    Asked::Agent(allow) => Asked::Agent([&allow[..], std::slice::from_ref(&m)].concat()),
+                    Asked::You => Asked::You,
+                };
+                v.push(Session::new(&m, &r.repo, asked));
             }
         }
-        v.push(Session::new("docker.io", "docker.io", &r.repo));
-        v.push(Session::new("mirror.gcr.io", "mirror.gcr.io", &r.repo));
+        v.push(Session::new("docker.io", &r.repo, asked.clone()));
+        v.push(Session::new("mirror.gcr.io", &r.repo, asked.clone()));
     } else {
-        v.push(Session::new(&r.registry, &r.registry, &r.repo));
+        v.push(Session::new(&r.registry, &r.repo, asked.clone()));
     }
     v
 }
 
 /// The first place that has the image (Docker Hub may say "too many pulls": then its mirror).
-pub fn resolve_any(r: &Ref) -> Result<(Arc<Session>, Manifest), String> {
+pub fn resolve_any(r: &Ref, asked: &Asked) -> Result<(Arc<Session>, Manifest), String> {
     let mut errs = vec![];
-    for s in sessions(r) {
+    for s in sessions(r, asked) {
         match resolve(&s, r) {
             Ok(m) => return Ok((Arc::new(s), m)),
             Err(e) => errs.push(format!("{}: {e}", s.registry)),
         }
     }
     let all = errs.join("; ");
+    if let Asked::Agent(_) = asked {
+        return Err(format!("could not get {}: {all}. (An agent gets images that anyone can download. The user can get others with: nakedbox pull {})", r.short(), r.full()));
+    }
     if all.contains("429") || all.to_ascii_lowercase().contains("toomanyrequests") {
         return Err(format!("Docker Hub limits pulls without a login ({all}). Log in with docker login, or try again later"));
     }
@@ -429,7 +483,7 @@ pub fn resolve_any(r: &Ref) -> Result<(Arc<Session>, Manifest), String> {
 /// The image's settings (environment, working folder, user, command).
 pub fn config(s: &Session, m: &Manifest, dir: &Path) -> Result<Value, String> {
     let p = dir.join("config.json");
-    blob(s, &m.config_digest, &p, &AtomicU64::new(0))?;
+    blob(s, &m.config_digest, MAX_JSON, &p, &AtomicU64::new(0))?;
     let v: Value = serde_json::from_slice(&fs::read(&p).map_err(|e| e.to_string())?).map_err(|e| format!("image settings: {e}"))?;
     let _ = fs::remove_file(&p);
     if let Some(a) = v["architecture"].as_str() {
@@ -466,12 +520,40 @@ mod tests {
         let r = Ref::parse("localhost:5000/team/app").unwrap();
         assert_eq!((r.registry.as_str(), r.repo.as_str(), r.tag.as_str()), ("localhost:5000", "team/app", "latest"));
         assert_eq!(api_base(&r.registry), "http://localhost:5000");
+        assert_eq!(api_base("127.0.0.1:5000"), "http://127.0.0.1:5000");
+        assert_eq!(api_base("localhost.example.com"), "https://localhost.example.com");
+        assert_eq!(api_base("127.0.0.1.example.com:5000"), "https://127.0.0.1.example.com:5000");
         let d = format!("ubuntu@sha256:{}", "a".repeat(64));
         assert_eq!(Ref::parse(&d).unwrap().digest.as_deref(), Some(&*format!("sha256:{}", "a".repeat(64))));
         assert_eq!(Ref::parse("bitnami/redis:7").unwrap().repo, "bitnami/redis");
         assert!(Ref::parse("Python:3").is_err());
         assert!(Ref::parse("py thon").is_err());
         assert!(Ref::parse("ubuntu@sha256:zz").is_err());
+        assert_eq!(Ref::parse("[::1]:5000/x").unwrap().registry, "[::1]:5000");
+        assert_eq!(Ref::parse("My-Registry.example.com/x").unwrap().registry, "my-registry.example.com");
+        for bad in ["evil.com\u{1b}[2J/x", "evil.com?a=./x", "evil.com#./x", "a.b:c/x", "a.b:99999/x", ":5000/x", "[::1/x", "[evil.com]/x", "é.com/x"] {
+            assert!(Ref::parse(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn logins_stay_with_you_and_encrypted() {
+        let agent = Session::new("registry.example.com", "x", Asked::Agent(vec![]));
+        assert!(agent.login(r#"Basic realm="x""#).unwrap_err().contains("does not get the user's"));
+        // an encrypted registry does not get to ask for your login on an open line
+        for asked in [Asked::You, Asked::Agent(vec![])] {
+            let s = Session::new("registry.example.com", "x", asked);
+            assert!(s.login(r#"Bearer realm="http://192.0.2.1/token",service="x""#).unwrap_err().contains("without encryption"));
+        }
+    }
+
+    #[test]
+    fn digests_are_checksums_and_nothing_else() {
+        let good = format!("sha256:{}", "0a".repeat(32));
+        assert_eq!(sha256_of(&good), Ok(&good[7..]));
+        for bad in ["", "sha256:", "sha512:00", "sha256:../../x", &good[..70], &format!("{good} HTTP/1.1\r\nX: y"), &good.to_uppercase()] {
+            assert!(sha256_of(bad).is_err(), "{bad:?}");
+        }
     }
 
     #[test]

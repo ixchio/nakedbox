@@ -46,6 +46,18 @@ pub fn cache_dir() -> PathBuf {
     home().join(".cache").join("nakedbox")
 }
 
+/// Make a folder that only you can open (boxes' disks, recordings and pulled images live in
+/// such folders). One that an older nakedbox left open to others is closed.
+pub fn private_dir(d: &std::path::Path) -> std::io::Result<()> {
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+    fs::DirBuilder::new().recursive(true).mode(0o700).create(d)?;
+    let md = fs::metadata(d)?;
+    if md.mode() & 0o077 != 0 && md.uid() == unsafe { libc::getuid() } {
+        fs::set_permissions(d, fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(())
+}
+
 /// Write the kernel and disk to the cache folder once (unpacked, so a box starts without
 /// unpacking anything), and return their paths.
 pub fn ensure() -> Result<(PathBuf, PathBuf), String> {

@@ -12,6 +12,8 @@
 //! (python:3.12, node:22, ubuntu ...): then the agent works inside the image, which is shared
 //! read-only by every box made from it, with the box's own changes on top.
 
+mod door;
+mod mux;
 mod ns;
 mod snap;
 mod unpack;
@@ -1186,6 +1188,8 @@ fn main() {
             name_server();
             std::process::exit(1);
         }
+        "--door" if args.len() >= 3 => std::process::exit(door::serve(&args[2], args.get(3).map(|s| s == "listen").unwrap_or(false))),
+        "--door-fetch" if args.len() >= 5 => std::process::exit(door::fetch(&args[2], &args[3], &args[4])),
         _ => {}
     }
     let dev = args.get(1).cloned().unwrap_or_else(|| "/dev/ttyS1".into());

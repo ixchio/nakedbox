@@ -14,9 +14,11 @@
 //!   kinds: 1 folder, 2 file, 3 symlink, 4 hard link, 5 char device, 6 block device, 7 fifo,
 //!          8 the image's settings (nb.json, kept next to its files)
 
+use ruzstd::decoding::errors::{FrameDecoderError, ReadFrameHeaderError};
+use ruzstd::decoding::{BlockDecodingStrategy, FrameDecoder};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::File;
-use std::io::{self, BufReader, Read, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::Path;
 
 pub const MAGIC: &[u8; 4] = b"NBX1";
@@ -57,7 +59,6 @@ impl Packing {
 pub fn open_layer(path: &Path, said: Packing) -> Result<Box<dyn Read>, String> {
     let mut f = BufReader::with_capacity(1 << 20, File::open(path).map_err(|e| format!("{}: {e}", path.display()))?);
     let head = {
-        use std::io::BufRead;
         f.fill_buf().map_err(|e| e.to_string())?.get(..4).map(|b| b.to_vec()).unwrap_or_default()
     };
     let packing = if head.starts_with(&[0x1f, 0x8b]) {
@@ -71,9 +72,51 @@ pub fn open_layer(path: &Path, said: Packing) -> Result<Box<dyn Read>, String> {
     };
     Ok(match packing {
         Packing::Gzip => Box::new(BufReader::with_capacity(1 << 20, flate2::read::MultiGzDecoder::new(f))),
-        Packing::Zstd => Box::new(BufReader::with_capacity(1 << 20, ruzstd::decoding::StreamingDecoder::new(f).map_err(|e| format!("zstd: {e}"))?)),
+        Packing::Zstd => Box::new(BufReader::with_capacity(1 << 20, Zstd { r: f, frame: FrameDecoder::new(), open: false })),
         Packing::Plain => Box::new(f),
     })
+}
+
+/// A zstd file, every frame of it. Podman and buildah give each file in a layer a frame of its
+/// own, with notes for themselves in between ("zstd:chunked"), so one frame is not the layer.
+struct Zstd<R: BufRead> {
+    r: R,
+    frame: FrameDecoder,
+    /// we are inside a frame
+    open: bool,
+}
+
+impl<R: BufRead> Read for Zstd<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let bad = |e: FrameDecoderError| io::Error::other(format!("zstd: {e}"));
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        loop {
+            if self.open {
+                while self.frame.can_collect() == 0 && !self.frame.is_finished() {
+                    self.frame.decode_blocks(&mut self.r, BlockDecodingStrategy::UptoBlocks(1)).map_err(bad)?;
+                }
+                let n = self.frame.read(buf)?;
+                if n > 0 {
+                    return Ok(n);
+                }
+                self.open = false;
+            }
+            if self.r.fill_buf()?.is_empty() {
+                return Ok(0);
+            }
+            match self.frame.reset(&mut self.r) {
+                Ok(()) => self.open = true,
+                Err(FrameDecoderError::ReadFrameHeaderError(ReadFrameHeaderError::SkipFrame { length, .. })) => {
+                    if io::copy(&mut (&mut self.r).take(length as u64), &mut io::sink())? < length as u64 {
+                        return Err(cut_off());
+                    }
+                }
+                Err(e) => return Err(bad(e)),
+            }
+        }
+    }
 }
 
 // ------------------------------------------------------------------ reading tar
@@ -110,12 +153,24 @@ fn cstr(b: &[u8]) -> Vec<u8> {
     b.iter().take_while(|&&c| c != 0).copied().collect()
 }
 
+// Limits on what an image may hold. They are far above any real image, and low enough that a
+// made-up one cannot use up this computer's memory while its layers are read.
+const MAX_FILES: u64 = 3_000_000;
+const MAX_NAMES: u64 = 512 << 20;
+const MAX_PATH: usize = 4096;
+const MAX_EXTRA: u64 = 32 << 20;
+const MAX_SIZE: u64 = 1 << 42;
+
 pub struct TarReader<R: Read> {
     r: R,
     /// bytes of the current entry's contents not read yet, then its padding
     left: u64,
     pad: u64,
     done: bool,
+}
+
+fn cut_off() -> io::Error {
+    io::Error::new(io::ErrorKind::UnexpectedEof, "it ends too early (the image is damaged)")
 }
 
 impl<R: Read> TarReader<R> {
@@ -127,10 +182,27 @@ impl<R: Read> TarReader<R> {
         let mut b = [0u8; 16384];
         while n > 0 {
             let k = n.min(b.len() as u64) as usize;
-            self.r.read_exact(&mut b[..k])?;
+            self.r.read_exact(&mut b[..k]).map_err(|e| if e.kind() == io::ErrorKind::UnexpectedEof { cut_off() } else { e })?;
             n -= k as u64;
         }
         Ok(())
+    }
+
+    /// The next 512-byte header. False when the layer ends here, between two entries.
+    fn header(&mut self, h: &mut [u8; 512]) -> io::Result<bool> {
+        let mut n = 0;
+        while n < h.len() {
+            match self.r.read(&mut h[n..]) {
+                Ok(0) if n == 0 => return Ok(false),
+                Ok(0) => return Err(cut_off()),
+                Ok(k) => n += k,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                // (the unpacker says this when a compressed layer stops halfway)
+                Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Err(cut_off()),
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(true)
     }
 
     fn read_all(&mut self, n: u64) -> io::Result<Vec<u8>> {
@@ -155,22 +227,24 @@ impl<R: Read> TarReader<R> {
         let mut long_name: Option<Vec<u8>> = None;
         let mut long_link: Option<Vec<u8>> = None;
         let mut pax: HashMap<Vec<u8>, Vec<u8>> = HashMap::new();
+        let mut extra = 0u64;
         loop {
             let mut h = [0u8; 512];
-            match self.r.read_exact(&mut h) {
-                Ok(()) => {}
-                Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => {
-                    self.done = true;
-                    return Ok(None);
-                }
-                Err(e) => return Err(e),
-            }
-            if h.iter().all(|&b| b == 0) {
+            if !self.header(&mut h)? || h.iter().all(|&b| b == 0) {
                 self.done = true;
                 return Ok(None);
             }
             let size = octal(&h[124..136]);
             let flag = h[156];
+            if size > MAX_SIZE {
+                return Err(io::Error::other("tar: a file with an impossible size"));
+            }
+            if matches!(flag, b'L' | b'K' | b'x' | b'X' | b'g') {
+                extra += size + 512;
+                if extra > MAX_EXTRA {
+                    return Err(io::Error::other("tar: too many extended headers"));
+                }
+            }
             match flag {
                 b'L' => {
                     long_name = Some(cstr(&self.read_all(size)?));
@@ -236,6 +310,9 @@ impl<R: Read> TarReader<R> {
                     }
                 }
             }
+            if hd.size > MAX_SIZE {
+                return Err(io::Error::other("tar: a file with an impossible size"));
+            }
             hd.kind = match flag {
                 b'0' | 0 | b'7' => FILE,
                 b'1' => HARDLINK,
@@ -297,6 +374,9 @@ fn parse_pax(d: &[u8], out: &mut HashMap<Vec<u8>, Vec<u8>>) {
 /// A path inside the image: relative, with no . or .. parts. None for the image's top folder,
 /// Err for a path that steps outside.
 pub fn clean(p: &[u8]) -> Result<Option<Vec<u8>>, ()> {
+    if p.len() > MAX_PATH {
+        return Err(());
+    }
     let mut out: Vec<u8> = Vec::with_capacity(p.len());
     for c in p.split(|&b| b == b'/') {
         match c {
@@ -332,6 +412,8 @@ pub struct Tree {
     pub map: BTreeMap<Vec<u8>, Final>,
     /// entries skipped because they would step outside the image, or are not supported
     pub skipped: u64,
+    /// how many bytes of names went in
+    names: u64,
 }
 
 fn under(p: &[u8]) -> (Vec<u8>, Vec<u8>) {
@@ -394,9 +476,13 @@ impl Tree {
                     return;
                 }
             }
+        } else if h.link.len() > MAX_PATH {
+            self.skipped += 1;
+            return;
         } else {
             h.link.clone()
         };
+        self.names += (p.len() + link.len()) as u64;
         if let Some(old) = self.map.get(&p) {
             if old.kind == DIR && h.kind != DIR {
                 // a folder replaced by a file takes everything in it along
@@ -544,12 +630,17 @@ impl<W: Write> Writer<W> {
 /// Pass 1: the final tree of these layers.
 pub fn plan(layers: &[(std::path::PathBuf, Packing)]) -> Result<Tree, String> {
     let mut t = Tree::default();
+    let mut entries = 0u64;
     for (i, (p, pk)) in layers.iter().enumerate() {
         let mut tr = TarReader::new(open_layer(p, *pk)?);
         let mut seq = 0u64;
         while let Some(h) = tr.next_entry().map_err(|e| format!("layer {}: {e}", i + 1))? {
             t.apply(i, seq, &h);
             seq += 1;
+            entries += 1;
+            if entries > MAX_FILES || t.names > MAX_NAMES {
+                return Err(format!("layer {}: more files than any real image has (the limit is {MAX_FILES})", i + 1));
+            }
         }
     }
     Ok(t)
@@ -650,6 +741,54 @@ mod tests {
         out
     }
 
+    const ZSTD: [u8; 6] = [0x28, 0xb5, 0x2f, 0xfd, 0, 0x38]; // a frame's start: 128 KB window
+
+    fn block(kind: usize, size: usize, last: bool) -> [u8; 3] {
+        let v = (size << 3 | kind << 1 | last as usize).to_le_bytes();
+        [v[0], v[1], v[2]]
+    }
+
+    fn frame(data: &[u8]) -> Vec<u8> {
+        [&ZSTD[..], &block(0, data.len(), true), data].concat()
+    }
+
+    fn unzstd(data: &[u8]) -> io::Result<u64> {
+        let mut r = Zstd { r: data, frame: FrameDecoder::new(), open: false };
+        io::copy(&mut r, &mut io::sink())
+    }
+
+    #[test]
+    fn zstd_layers_of_many_frames() {
+        // the way podman and buildah pack a layer: a frame for each file, notes in between
+        let t = tar(&[("a", b'0', "one", ""), ("b", b'0', "two", ""), ("c", b'0', "three", "")]);
+        let mut z = vec![];
+        for part in t.chunks(700) {
+            z.extend(frame(part));
+            z.extend([0x50, 0x2a, 0x4d, 0x18, 3, 0, 0, 0, b'n', b'b', b'x']);
+        }
+        let mut r = Zstd { r: &z[..], frame: FrameDecoder::new(), open: false };
+        let mut got = vec![];
+        r.read_to_end(&mut got).unwrap();
+        assert_eq!(got, t);
+        assert!(unzstd(&z[..z.len() - 1]).is_err(), "notes cut off");
+        assert!(unzstd(&z[..z.len() - 12]).is_err(), "a frame cut off");
+        assert!(unzstd(&[&z[..], b"more"].concat()).is_err(), "something else after it");
+    }
+
+    #[test]
+    fn zstd_layers_that_blow_up_are_errors() {
+        // 16,000 orders to repeat the last bytes 131,074 times each, in one 36 KB block: 2 GB in
+        // memory for a decoder that does not look at a block's size (RUSTSEC-2026-0344)
+        let mut orders = vec![0u8]; // no new text
+        orders.extend((16_000u16 | 0x8000).to_be_bytes()); // this many orders
+        orders.extend([0x54, 0, 2, 52]); // all of one kind: no text, 4 bytes back, the longest repeat
+        orders.extend(vec![0xff; 16_000 * 18 / 8]); // 2 bits of distance and 16 of length, all ones
+        orders.push(1);
+        let bomb = [&ZSTD[..], &block(0, 8, false), b"nakedbox", &block(2, orders.len(), true), &orders].concat();
+        assert!(orders.len() < 128 << 10);
+        assert!(unzstd(&bomb).is_err());
+    }
+
     #[test]
     fn layers_flatten_like_docker() {
         let d = std::env::temp_dir().join(format!("nb-flatten-{}", std::process::id()));
@@ -690,6 +829,43 @@ mod tests {
         let (mb, ratio, files) = t.disk_plan();
         assert!(mb >= 64 && ratio >= 4096 && files == 7);
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn damaged_and_made_up_layers_are_errors() {
+        let whole = tar(&[("a", b'0', "hello", ""), ("b", b'0', "world", "")]);
+        let read = |d: &[u8]| -> Result<usize, String> {
+            let mut t = TarReader::new(d);
+            let mut n = 0;
+            while t.next_entry().map_err(|e| e.to_string())?.is_some() {
+                n += 1;
+            }
+            Ok(n)
+        };
+        assert_eq!(read(&whole), Ok(2));
+        // some programs leave out the empty blocks at the end: fine
+        assert_eq!(read(&whole[..2048]), Ok(2));
+        // cut in the middle of a header, or of a file: not fine
+        assert!(read(&whole[..1300]).is_err());
+        assert!(read(&whole[..515]).is_err());
+        // a compressed layer that stops halfway
+        let mut z = flate2::write::GzEncoder::new(vec![], flate2::Compression::fast());
+        z.write_all(&whole).unwrap();
+        let z = z.finish().unwrap();
+        let mut t = TarReader::new(flate2::read::MultiGzDecoder::new(&z[..z.len() / 2]));
+        assert!((0..3).any(|_| t.next_entry().is_err()), "half a layer is not a small layer");
+        // a file of 2^60 bytes, and extended headers without end
+        let mut big = hdr("huge", b'0', 0, "");
+        big[124..136].copy_from_slice(&[0x80, 0, 0, 0, 0x10, 0, 0, 0, 0, 0, 0, 0]);
+        assert!(read(&big).is_err());
+        let mut many = vec![];
+        for _ in 0..5 {
+            many.extend(hdr("x", b'x', 8 << 20, ""));
+            many.extend(vec![b'1'; 8 << 20]);
+        }
+        assert!(read(&many).is_err());
+        // names longer than Linux knows are skipped
+        assert_eq!(clean(&vec![b'a'; 5000]), Err(()));
     }
 
     #[test]

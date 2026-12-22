@@ -1,11 +1,14 @@
 #!/bin/bash
 # usage: mkinitramfs.sh OUT.cpio BUSYBOX NAKEDEYE NAKEDBOXD [EXTRA_DIR]
+# The same input gives the same output: every file gets the one date in SOURCE_DATE_EPOCH, and
+# rights do not depend on how the files lie here.
 set -euo pipefail
 OUT=$1; BB=$2; EYE=$3; NBD=$4; EXTRA=${5:-}
 HERE=$(cd "$(dirname "$0")" && pwd)
 GEN=${GEN_INIT_CPIO:?set GEN_INIT_CPIO to linux/usr/gen_init_cpio}
 SRC=$HERE/rootfs
 L=$(mktemp)
+mode() { if [ -x "$1" ]; then echo 0755; else echo 0644; fi; }
 {
 for d in /bin /sbin /usr /usr/bin /usr/sbin /etc /proc /sys /dev /run /home /var /var/log /srv /mnt /opt /lib /nb; do echo "dir $d 0755 0 0"; done
 echo "dir /tmp 1777 0 0"
@@ -25,7 +28,7 @@ if [ -d "$SRC/overlay" ]; then
   (cd "$SRC/overlay" && find . -mindepth 1 | sort) | while read -r p; do
     q=${p#.}
     if [ -d "$SRC/overlay/$p" ]; then echo "dir $q 0755 0 0"
-    else m=$(stat -c %a "$SRC/overlay/$p"); echo "file $q $SRC/overlay/$p 0$m 0 0"; fi
+    else echo "file $q $SRC/overlay/$p $(mode "$SRC/overlay/$p") 0 0"; fi
   done
 fi
 echo "file /bin/busybox $BB 0755 0 0"
@@ -42,10 +45,10 @@ if [ -n "$EXTRA" ] && [ -d "$EXTRA" ]; then
   (cd "$EXTRA" && find . -mindepth 1 | sort) | while read -r p; do
     q=${p#.}
     if [ -d "$EXTRA/$p" ]; then echo "dir $q 0755 0 0"
-    else m=$(stat -c %a "$EXTRA/$p"); echo "file $q $EXTRA/$p 0$m 0 0"; fi
+    else echo "file $q $EXTRA/$p $(mode "$EXTRA/$p") 0 0"; fi
   done
 fi
 } | awk '!seen[$2]++' > "$L"
-"$GEN" "$L" > "$OUT"
+"$GEN" -t "${SOURCE_DATE_EPOCH:-1796083200}" "$L" > "$OUT"
 rm -f "$L"
 ls -la "$OUT"

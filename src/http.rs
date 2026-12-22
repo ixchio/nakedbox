@@ -69,6 +69,16 @@ impl Write for Conn {
     }
 }
 
+/// Who asked for a download.
+#[derive(Clone, Debug)]
+pub enum Asked {
+    /// you did: any address, with your logins
+    You,
+    /// an agent did, by naming an image: the internet only, as for its box (and the hosts that
+    /// you let its box reach), and never with your logins
+    Agent(Vec<String>),
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Url {
     pub tls: bool,
@@ -80,6 +90,10 @@ pub struct Url {
 
 impl Url {
     pub fn parse(u: &str) -> Result<Url, String> {
+        // (such an address could end a request early and start another one)
+        if u.chars().any(char::is_control) {
+            return Err("an address with characters that do not belong in one".into());
+        }
         let (tls, rest) = if let Some(r) = u.strip_prefix("https://") {
             (true, r)
         } else if let Some(r) = u.strip_prefix("http://") {
@@ -101,7 +115,7 @@ impl Url {
         if host.is_empty() {
             return Err(format!("no host in {u}"));
         }
-        Ok(Url { tls, host: host.trim_matches(|c| c == '[' || c == ']').to_string(), port, path })
+        Ok(Url { tls, host: host.trim_matches(|c| c == '[' || c == ']').to_string(), port, path: path.replace(' ', "%20") })
     }
 
     pub fn origin(&self) -> String {
@@ -140,10 +154,28 @@ fn host_header(u: &Url) -> String {
     }
 }
 
-/// Open a connection to the address's host, directly or through your proxy.
-fn connect(u: &Url) -> Result<Conn, String> {
+/// Open a connection to the address's host.
+fn connect(u: &Url, asked: &Asked) -> Result<Conn, String> {
+    let tcp = match asked {
+        Asked::You => reach(u)?,
+        // the same checks as for a connection that comes out of a box
+        Asked::Agent(allow) => crate::proxy::dial(&u.host, u.port, allow)?.0,
+    };
+    tcp.set_read_timeout(Some(Duration::from_secs(90))).ok();
+    tcp.set_write_timeout(Some(Duration::from_secs(90))).ok();
+    tcp.set_nodelay(true).ok();
+    if !u.tls {
+        return Ok(Conn::Plain(tcp));
+    }
+    let name = rustls::pki_types::ServerName::try_from(u.host.trim_end_matches('.').to_string()).map_err(|e| format!("{}: {e}", u.host))?;
+    let c = rustls::ClientConnection::new(tls_config(), name).map_err(|e| e.to_string())?;
+    Ok(Conn::Tls(Box::new(rustls::StreamOwned::new(c, tcp))))
+}
+
+/// Reach a host for you, directly or through your proxy.
+fn reach(u: &Url) -> Result<TcpStream, String> {
     let to = Duration::from_secs(20);
-    let tcp = match crate::proxy::upstream_for(&u.host).filter(|_| u.tls) {
+    Ok(match crate::proxy::upstream_for(&u.host).filter(|_| u.tls) {
         Some(up) => {
             let ua: SocketAddr = up.addr.to_socket_addrs().map_err(|e| format!("your proxy {}: {e}", up.addr))?.next().ok_or("your proxy has no address")?;
             let mut s = TcpStream::connect_timeout(&ua, to).map_err(|e| format!("your proxy {}: {e}", up.addr))?;
@@ -186,16 +218,18 @@ fn connect(u: &Url) -> Result<Conn, String> {
             }
             got.ok_or(last)?
         }
-    };
-    tcp.set_read_timeout(Some(Duration::from_secs(90))).ok();
-    tcp.set_write_timeout(Some(Duration::from_secs(90))).ok();
-    tcp.set_nodelay(true).ok();
-    if !u.tls {
-        return Ok(Conn::Plain(tcp));
+    })
+}
+
+/// One line of an answer (added to `line`). A server does not get to fill this computer's
+/// memory with a line that never ends.
+fn read_line(r: &mut BufReader<Conn>, line: &mut String) -> io::Result<usize> {
+    const MAX: u64 = 64 << 10;
+    let n = r.by_ref().take(MAX).read_line(line)?;
+    if n as u64 == MAX && !line.ends_with('\n') {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "the server sent a line that never ends"));
     }
-    let name = rustls::pki_types::ServerName::try_from(u.host.trim_end_matches('.').to_string()).map_err(|e| format!("{}: {e}", u.host))?;
-    let c = rustls::ClientConnection::new(tls_config(), name).map_err(|e| e.to_string())?;
-    Ok(Conn::Tls(Box::new(rustls::StreamOwned::new(c, tcp))))
+    Ok(n)
 }
 
 pub struct Response {
@@ -215,10 +249,14 @@ impl Response {
         self.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.as_str())
     }
 
-    pub fn text(mut self) -> Result<String, String> {
+    /// The whole answer, if it is not bigger than `max` bytes.
+    pub fn bytes(mut self, max: u64) -> Result<Vec<u8>, String> {
         let mut v = Vec::new();
-        self.by_ref().take(64 << 20).read_to_end(&mut v).map_err(|e| e.to_string())?;
-        Ok(String::from_utf8_lossy(&v).into_owned())
+        self.by_ref().take(max + 1).read_to_end(&mut v).map_err(|e| e.to_string())?;
+        if v.len() as u64 > max {
+            return Err(format!("an answer of more than {} MB", max >> 20));
+        }
+        Ok(v)
     }
 }
 
@@ -243,11 +281,11 @@ impl Read for Response {
                 }
                 if *left == 0 {
                     let mut line = String::new();
-                    r.read_line(&mut line)?;
+                    read_line(r, &mut line)?;
                     if line.trim().is_empty() {
                         // the end of the previous chunk
                         line.clear();
-                        r.read_line(&mut line)?;
+                        read_line(r, &mut line)?;
                     }
                     let hex = line.trim().split(';').next().unwrap_or("");
                     let n = u64::from_str_radix(hex, 16).map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "bad chunk"))?;
@@ -255,7 +293,7 @@ impl Read for Response {
                         // trailers, up to the empty line
                         loop {
                             line.clear();
-                            if r.read_line(&mut line)? == 0 || line.trim().is_empty() {
+                            if read_line(r, &mut line)? == 0 || line.trim().is_empty() {
                                 break;
                             }
                         }
@@ -277,16 +315,19 @@ impl Read for Response {
     }
 }
 
-/// One request, following redirects. `headers` go to the first host only: a redirect to
-/// another host (a download server) does not get your login.
-pub fn request(method: &str, url: &str, headers: &[(&str, &str)]) -> Result<Response, String> {
+/// One request, following redirects. Your login goes to the first server only: a redirect to
+/// another one (a download server, or another port of the same computer) does not get it.
+pub fn request(method: &str, url: &str, headers: &[(&str, &str)], asked: &Asked) -> Result<Response, String> {
     let mut u = Url::parse(url)?;
-    let first_host = u.host.clone();
+    let first = u.origin();
+    if headers.iter().any(|(_, v)| v.contains(['\r', '\n'])) {
+        return Err(format!("{}: a header that does not fit on one line", u.host));
+    }
     for _ in 0..10 {
-        let mut c = connect(&u)?;
+        let mut c = connect(&u, asked)?;
         let mut req = format!("{method} {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: nakedbox/{}\r\nConnection: close\r\n", u.path, host_header(&u), env!("CARGO_PKG_VERSION"));
         for (k, v) in headers {
-            if u.host != first_host && k.eq_ignore_ascii_case("authorization") {
+            if u.origin() != first && k.eq_ignore_ascii_case("authorization") {
                 continue;
             }
             req.push_str(&format!("{k}: {v}\r\n"));
@@ -295,13 +336,16 @@ pub fn request(method: &str, url: &str, headers: &[(&str, &str)]) -> Result<Resp
         c.write_all(req.as_bytes()).and_then(|_| c.flush()).map_err(|e| format!("{}: {e}", u.host))?;
         let mut r = BufReader::with_capacity(256 << 10, c);
         let mut line = String::new();
-        r.read_line(&mut line).map_err(|e| format!("{}: {e}", u.host))?;
+        read_line(&mut r, &mut line).map_err(|e| format!("{}: {e}", u.host))?;
         let status: u16 = line.split_whitespace().nth(1).and_then(|s| s.parse().ok()).ok_or_else(|| format!("{}: no answer", u.host))?;
         let mut hs = vec![];
         loop {
             line.clear();
-            if r.read_line(&mut line).map_err(|e| format!("{}: {e}", u.host))? == 0 {
+            if read_line(&mut r, &mut line).map_err(|e| format!("{}: {e}", u.host))? == 0 {
                 break;
+            }
+            if hs.len() > 500 {
+                return Err(format!("{}: too many headers", u.host));
             }
             let l = line.trim_end();
             if l.is_empty() {
@@ -314,7 +358,11 @@ pub fn request(method: &str, url: &str, headers: &[(&str, &str)]) -> Result<Resp
         let get = |n: &str| hs.iter().find(|(k, _)| k.eq_ignore_ascii_case(n)).map(|(_, v)| v.clone());
         if matches!(status, 301 | 302 | 303 | 307 | 308) {
             if let Some(loc) = get("location") {
-                u = u.join(&loc)?;
+                let to = u.join(&loc)?;
+                if u.tls && !to.tls {
+                    return Err(format!("{} sent us on to an address without encryption ({})", u.host, to.host));
+                }
+                u = to;
                 continue;
             }
         }
@@ -332,8 +380,8 @@ pub fn request(method: &str, url: &str, headers: &[(&str, &str)]) -> Result<Resp
     Err(format!("too many redirects from {url}"))
 }
 
-pub fn get(url: &str, headers: &[(&str, &str)]) -> Result<Response, String> {
-    request("GET", url, headers)
+pub fn get(url: &str, headers: &[(&str, &str)], asked: &Asked) -> Result<Response, String> {
+    request("GET", url, headers, asked)
 }
 
 #[cfg(test)]
@@ -351,5 +399,64 @@ mod tests {
         assert_eq!(u.join("blob").unwrap().path, "/v2/library/python/manifests/blob");
         assert_eq!(Url::parse("https://[::1]:8443/x").unwrap().host, "::1");
         assert_eq!(Url::parse("https://h?q=1").unwrap().path, "/?q=1");
+        assert_eq!(u.join("/a file").unwrap().path, "/a%20file");
+        // an address that would write a request of its own
+        for bad in ["https://h/x HTTP/1.1\r\nHost: y", "https://h/\rx", "http://h\n.example.com/", "https://h/\0"] {
+            assert!(Url::parse(bad).is_err(), "{bad:?}");
+            assert!(u.join(bad.trim_start_matches("https://h")).is_err(), "{bad:?}");
+        }
+    }
+
+    /// A server that gives these answers, one for each connection, and says what it was asked.
+    fn server(answers: Vec<String>) -> (u16, std::thread::JoinHandle<Vec<String>>) {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        let t = std::thread::spawn(move || {
+            let mut asked = vec![];
+            for a in answers {
+                let (s, _) = l.accept().unwrap();
+                let mut r = BufReader::new(s.try_clone().unwrap());
+                let mut head = String::new();
+                while r.read_line(&mut head).unwrap() > 2 {}
+                asked.push(head);
+                (&s).write_all(a.as_bytes()).unwrap();
+            }
+            asked
+        });
+        (port, t)
+    }
+
+    #[test]
+    fn a_login_goes_to_one_server_only() {
+        let ok = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok".to_string();
+        let to = |a: String| format!("HTTP/1.1 302 Found\r\nLocation: {a}\r\nContent-Length: 0\r\n\r\n");
+        // another port of the same computer is another server; another page of this one is not
+        let (other, seen_there) = server(vec![ok.clone()]);
+        let (first, seen_here) = server(vec![to("/moved".into()), to(format!("http://127.0.0.1:{other}/x"))]);
+        let r = get(&format!("http://127.0.0.1:{first}/"), &[("Authorization", "Basic c2VjcmV0"), ("Accept", "a/b")], &Asked::You).unwrap();
+        assert_eq!(r.bytes(10).unwrap(), b"ok");
+        assert!(seen_here.join().unwrap().iter().all(|h| h.contains("c2VjcmV0")));
+        let there = seen_there.join().unwrap().remove(0);
+        assert!(there.contains("Accept: a/b") && !there.contains("Authorization"), "{there}");
+        // an answer that is too long is an error, not half an answer
+        let (p, t) = server(vec![ok]);
+        assert!(get(&format!("http://127.0.0.1:{p}/"), &[], &Asked::You).unwrap().bytes(1).is_err());
+        t.join().unwrap();
+        assert!(get("http://127.0.0.1:1/", &[("Authorization", "a\r\nb: c")], &Asked::You).is_err());
+    }
+
+    #[test]
+    fn downloads_for_an_agent_stay_on_the_internet() {
+        let ok = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok".to_string();
+        let (port, t) = server(vec![ok]);
+        for host in ["127.0.0.1", "localhost", "127.1", "[::1]", "[::ffff:127.0.0.1]"] {
+            let e = get(&format!("http://{host}:{port}/"), &[], &Asked::Agent(vec![])).err().unwrap();
+            assert!(e.contains("your computer") || e.contains("cannot find"), "{host}: {e}");
+        }
+        assert!(get("https://192.168.1.1/", &[], &Asked::Agent(vec![])).err().unwrap().contains("home or office"));
+        // unless you let the agent's box reach it
+        let r = get(&format!("http://127.0.0.1:{port}/"), &[], &Asked::Agent(vec![format!("127.0.0.1:{port}")])).unwrap();
+        assert_eq!(r.bytes(10).unwrap(), b"ok");
+        t.join().unwrap();
     }
 }

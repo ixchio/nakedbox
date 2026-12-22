@@ -80,15 +80,15 @@ fn tools() -> Value {
          "inputSchema":{"type":"object","properties":{"since":{"type":"string"},"diff":{"type":"boolean","description":"include the diff (default true)"}}}},
         {"name":"timeline","description":"The flight recorder: every step taken in this box with its result, changed files and web requests.",
          "inputSchema":{"type":"object","properties":{"last":{"type":"integer","description":"how many recent entries (default 50)"}}}},
-        {"name":"expose","description":"Open a port of the box to the user's computer, to preview a server you started in the box. The program must listen on 0.0.0.0, not 127.0.0.1. Returns the address to open on the user's computer.",
+        {"name":"expose","description":"Open a port of the box to the user's computer, to preview a server you started in the box. Returns the address to open on the user's computer.",
          "inputSchema":{"type":"object","properties":{"port":{"type":"integer","description":"port inside the box"}},"required":["port"]}},
         {"name":"copy_in","description":"Copy a file from the user's project folder into the box.",
          "inputSchema":{"type":"object","properties":{"from":{"type":"string","description":"path in the project folder (relative)"},"to":{"type":"string","description":"path in the box (default /work/<same name>)"}},"required":["from"]}},
-        {"name":"copy_out","description":"Copy a file from the box into the user's project folder.",
+        {"name":"copy_out","description":"Copy a file from the box into the user's project folder. Not into places other programs obey (.git, .vscode, .claude, .bashrc and the like).",
          "inputSchema":{"type":"object","properties":{"from":{"type":"string","description":"path in the box"},"to":{"type":"string","description":"path in the project folder (relative)"},"overwrite":{"type":"boolean","description":"replace an existing file (default false)"}},"required":["from","to"]}},
         {"name":"box_info","description":"About the box: memory, disk, uptime, network rules, checkpoints, where the flight recording is.",
          "inputSchema":{"type":"object","properties":{}}},
-        {"name":"reset","description":"Throw this box away and start a fresh one (about a second). Everything in the old box is lost; its recording stays. Give an image to switch systems: a Docker image such as python:3.12-slim, node:22-slim or ubuntu:24.04 (downloaded the first time, then shared), or tiny for the built-in tiny box.",
+        {"name":"reset","description":"Throw this box away and start a fresh one (about a second). Everything in the old box is lost; its recording stays. Give an image to switch systems: a public Docker image such as python:3.12-slim, node:22-slim or ubuntu:24.04 (downloaded the first time, then shared), or tiny for the built-in tiny box.",
          "inputSchema":{"type":"object","properties":{"image":{"type":"string","description":"e.g. python:3.12-slim, node:22-slim, ubuntu:24.04, or tiny"}}}}
     ])
 }
@@ -159,9 +159,11 @@ pub fn short_changes(c: &Value) -> String {
     }
 }
 
-/// Resolve a path inside the shared project folder, refusing anything outside it.
+/// A path in the shared project folder, with every link in it followed, refusing anything
+/// that is, or leads, outside that folder. What comes back is the real place on disk.
 fn safe_host_path(share: &Path, p: &str) -> Result<PathBuf, String> {
     let share = share.canonicalize().map_err(|e| format!("project folder: {e}"))?;
+    let outside = || format!("{p} is outside the project folder {}", share.display());
     let rel = Path::new(p);
     let joined = if rel.is_absolute() { rel.to_path_buf() } else { share.join(rel) };
     let mut norm = PathBuf::new();
@@ -172,17 +174,60 @@ fn safe_host_path(share: &Path, p: &str) -> Result<PathBuf, String> {
             other => norm.push(other),
         }
     }
+    if !norm.starts_with(&share) {
+        return Err(outside());
+    }
+    // The part that is already there (a link counts, even one that leads nowhere) is followed
+    // to where it really is; the rest does not exist yet, so it holds no links.
     let mut probe = norm.clone();
-    while !probe.exists() {
+    let mut rest = Vec::new();
+    while std::fs::symlink_metadata(&probe).is_err() {
+        let Some(name) = probe.file_name().map(|n| n.to_os_string()) else { return Err(outside()) };
         if !probe.pop() {
-            break;
+            return Err(outside());
         }
+        rest.push(name);
     }
-    let real = probe.canonicalize().unwrap_or(probe);
-    if !real.starts_with(&share) || !norm.starts_with(&share) {
-        return Err(format!("{p} is outside the project folder {}", share.display()));
+    let mut real = probe.canonicalize().map_err(|_| format!("{p} goes through a link that leads nowhere"))?;
+    if !real.starts_with(&share) {
+        return Err(outside());
     }
-    Ok(norm)
+    for name in rest.iter().rev() {
+        real.push(name);
+    }
+    Ok(real)
+}
+
+/// Files and folders in a project that other programs on your computer obey, most of them without
+/// asking: a hook runs at your next commit, an editor's settings name programs to start, an
+/// agent's settings give it more rights. Nothing from a box goes there by itself.
+const OBEYED: &[&str] = &[
+    ".git", ".gitconfig", ".gitmodules", ".hg", ".husky", ".vscode", ".idea", ".cursor", ".windsurf", ".zed", ".claude", ".claude.json", ".codex",
+    ".gemini", ".mcp.json", ".ssh", ".gnupg", ".config", ".local", ".bashrc", ".bash_profile", ".bash_login", ".bash_logout", ".bash_aliases",
+    ".profile", ".zshrc", ".zshenv", ".zprofile", ".zlogin", ".zlogout", ".envrc", ".npmrc", ".yarnrc", ".yarnrc.yml", ".pypirc", ".netrc",
+    ".vimrc", ".exrc", ".gdbinit", ".lldbinit", ".ripgreprc",
+];
+
+/// The part of a path inside the project folder that other programs obey, if it has one.
+fn obeyed(share: &Path, path: &Path) -> Option<String> {
+    let share = share.canonicalize().ok()?;
+    let inside = path.strip_prefix(&share).unwrap_or(path);
+    inside.components().find_map(|c| {
+        // the other ways to write a name that some disks take for the same one: .GIT, .git with
+        // characters nobody sees in it, and on Windows disks ".git ." and git~1
+        let seen: String = c.as_os_str().to_string_lossy().chars().filter(|c| !matches!(*c as u32, 0x200b..=0x200f | 0x202a..=0x202e | 0x2060..=0x206f | 0xfeff)).collect();
+        let name = seen.trim_end_matches(['.', ' ']).to_lowercase();
+        (OBEYED.contains(&name.as_str()) || name == "git~1").then_some(name)
+    })
+}
+
+/// Write a file that came out of a box. The last part of the path is never followed if it is a
+/// link: the path was checked a moment ago, and this keeps a change since then from mattering.
+fn write_host_file(path: &Path, data: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut f = std::fs::OpenOptions::new().write(true).create(true).truncate(true).custom_flags(libc::O_NOFOLLOW).open(path)?;
+    f.write_all(data)
 }
 
 impl Sess {
@@ -210,7 +255,7 @@ impl Sess {
             *sh.client.lock().unwrap() = self.client.clone();
             fleet::serve_ctl(sh.clone())?;
             fleet::start_sampler(sh.clone());
-            *sh.flight.lock().unwrap() = Some(Flight::new(json!({"client": self.client, "box": name, "version": env!("CARGO_PKG_VERSION"), "network": self.o.net, "allow": self.o.allow,
+            *sh.flight.lock().unwrap() = Some(Flight::new(json!({"client": self.client, "box": name, "version": env!("CARGO_PKG_VERSION"), "network": self.o.net, "allow": self.o.allow, "only": self.o.only,
                 "cpus": self.o.cpus, "mem_mb": self.o.mem, "disk_mb": self.o.disk_mb, "image": self.o.image})));
             self.sh = Some(sh);
             self._lock = Some(lock);
@@ -267,10 +312,14 @@ impl Sess {
         }
     }
 
-    fn monitor(&self, cmd: &str) -> Result<String, String> {
+    /// Open a port of the box on this computer. Returns the port here.
+    fn expose(&self, port: u16) -> Result<u16, String> {
         match &self.target {
-            Target::Named(name) => Ok(fleet::ctl(name, &json!({"op":"monitor","cmd":cmd}), Duration::from_secs(10))?["out"].as_str().unwrap_or("").to_string()),
-            Target::Own => self.sh.as_ref().ok_or("no box yet")?.vm()?.monitor(cmd),
+            Target::Named(name) => {
+                let v = fleet::ctl(name, &json!({"op":"expose","port":port}), Duration::from_secs(10))?;
+                v["host_port"].as_u64().map(|p| p as u16).ok_or_else(|| "the box did not say which port it opened".to_string())
+            }
+            Target::Own => self.sh.as_ref().ok_or("no box yet")?.vm()?.expose(port, 0),
         }
     }
 
@@ -292,7 +341,7 @@ impl Sess {
 
     /// The sizes, network and image of the agent's own box, for the panel.
     fn spec(&self) -> Value {
-        json!({"cpus": self.o.cpus, "mem_mb": self.o.mem, "disk_mb": self.o.disk_mb, "net": self.o.net, "root": self.o.root, "allow": self.o.allow, "image": self.o.image})
+        json!({"cpus": self.o.cpus, "mem_mb": self.o.mem, "disk_mb": self.o.disk_mb, "net": self.o.net, "root": self.o.root, "allow": self.o.allow, "only": self.o.only, "image": self.o.image})
     }
 
     /// The image the box runs, if it is not the tiny box.
@@ -339,7 +388,7 @@ impl Sess {
         if !net.is_empty() {
             let blocked: Vec<&Value> = net.iter().filter(|v| v["allowed"] != json!(true)).collect();
             if !blocked.is_empty() {
-                text.push_str("\n\nnakedbox blocked network requests to the user's computer or local network:\n");
+                text.push_str("\n\nnakedbox blocked these network requests (the reason is after each one):\n");
                 for b in blocked.iter().take(5) {
                     text.push_str(&format!("  {}\n", flight::net_line(b)));
                 }
@@ -533,12 +582,8 @@ impl Sess {
             }
             "expose" => {
                 let port = a.get("port").and_then(|v| v.as_u64()).filter(|p| (1..=65535).contains(p)).ok_or("port must be a number from 1 to 65535")? as u16;
-                let hp = std::net::TcpListener::bind("127.0.0.1:0").and_then(|l| l.local_addr()).map(|a| a.port()).map_err(|e| e.to_string())?;
-                let out = self.monitor(&format!("hostfwd_add n0 tcp:127.0.0.1:{hp}-10.0.2.15:{port}"))?;
-                if !out.is_empty() {
-                    return Err(format!("could not open the port: {out}"));
-                }
-                Ok((format!("http://127.0.0.1:{hp} on the user's computer now leads to port {port} in the box. (The program must listen on 0.0.0.0.)"), what, String::new()))
+                let hp = self.expose(port).map_err(|e| format!("could not open the port: {e}"))?;
+                Ok((format!("http://127.0.0.1:{hp} on the user's computer now leads to port {port} in the box."), what, String::new()))
             }
             "copy_in" => {
                 let from = s(a, "from").ok_or("from is required")?;
@@ -561,6 +606,9 @@ impl Sess {
                 let from = s(a, "from").ok_or("from is required")?;
                 let to = s(a, "to").ok_or("to is required")?;
                 let hp = safe_host_path(&self.o.share, to)?;
+                if let Some(what) = obeyed(&self.o.share, &hp).or_else(|| obeyed(&self.o.share, Path::new(to))) {
+                    return Err(format!("copy_out does not write to {to}: other programs on the user's computer obey what is in {what}. Give the file another name, and tell the user where it should go."));
+                }
                 if hp.exists() && a.get("overwrite") != Some(&json!(true)) {
                     return Err(format!("{to} already exists in the project folder; pass overwrite: true to replace it"));
                 }
@@ -575,7 +623,7 @@ impl Sess {
                 if let Some(p) = hp.parent() {
                     std::fs::create_dir_all(p).map_err(|e| e.to_string())?;
                 }
-                std::fs::write(&hp, &data).map_err(|e| e.to_string())?;
+                write_host_file(&hp, &data).map_err(|e| format!("{to}: {e}"))?;
                 Ok((format!("copied {} bytes from the box ({}) to {}", data.len(), v["path"].as_str().unwrap_or(from), hp.display()), what, String::new()))
             }
             "box_info" => {
@@ -598,17 +646,22 @@ impl Sess {
                     v["disk_mb"]["note"].as_str().unwrap_or("in memory")
                 ));
                 t.push_str(&format!("you: {}\n", v["you_are"].as_str().unwrap_or("")));
-                let (net_on, allow) = match &self.target {
+                let (net_on, allow, only) = match &self.target {
                     Target::Named(n) => {
                         let st = fleet::stats(n).unwrap_or(json!({}));
-                        (st["net"].as_bool().unwrap_or(true), st["allow"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect::<Vec<_>>()).unwrap_or_default())
+                        let list = |k: &str| st[k].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect::<Vec<_>>()).unwrap_or_default();
+                        (st["net"].as_bool().unwrap_or(true), list("allow"), list("only"))
                     }
-                    Target::Own => (self.o.net, self.o.allow.clone()),
+                    Target::Own => (self.o.net, self.o.allow.clone(), self.o.only.clone()),
                 };
                 t.push_str(&format!(
                     "network: {}\n",
                     if net_on {
-                        let mut n = String::from("internet only, through the nakedbox door (the user's computer and local network are blocked; every request is logged)");
+                        let mut n = if only.is_empty() {
+                            String::from("internet only, through the nakedbox door (the user's computer and local network are blocked; every request is logged)")
+                        } else {
+                            format!("only these sites, through the nakedbox door: {} (the user chose them; everything else is refused, and every request is logged)", only.join(", "))
+                        };
                         if !allow.is_empty() {
                             n.push_str(&format!("; also allowed: {}", allow.join(", ")));
                         }
@@ -635,6 +688,7 @@ impl Sess {
                     };
                     let mut o = self.base.clone();
                     o.image = image;
+                    o.by_agent = true;
                     o.image_defaults();
                     if o.image.is_some() {
                         // get the image before the old box goes, so a bad name loses nothing
@@ -750,4 +804,56 @@ pub fn serve(o: Opts, named: Option<String>) -> i32 {
         let _ = std::fs::remove_file(fleet::sock_path(&sh.name));
     }
     0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{obeyed, safe_host_path, write_host_file, Path};
+    use std::os::unix::fs::symlink;
+
+    #[test]
+    fn copies_stay_inside_the_project_folder() {
+        let top = std::env::temp_dir().join(format!("nb-share-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&top);
+        let (share, other) = (top.join("project"), top.join("other"));
+        std::fs::create_dir_all(share.join("sub")).unwrap();
+        std::fs::create_dir_all(&other).unwrap();
+        std::fs::write(share.join("a.txt"), "a").unwrap();
+        std::fs::write(other.join("secret"), "s").unwrap();
+        symlink(share.join("a.txt"), share.join("link-inside")).unwrap();
+        symlink(other.join("secret"), share.join("link-to-file")).unwrap();
+        symlink(&other, share.join("link-to-dir")).unwrap();
+        symlink(other.join("not-there-yet"), share.join("link-to-nowhere")).unwrap();
+        let share_real = share.canonicalize().unwrap();
+
+        // inside: files that exist, files that do not exist yet, links that stay inside
+        assert_eq!(safe_host_path(&share, "a.txt").unwrap(), share_real.join("a.txt"));
+        assert_eq!(safe_host_path(&share, "./sub/new/deep.txt").unwrap(), share_real.join("sub/new/deep.txt"));
+        assert_eq!(safe_host_path(&share, "link-inside").unwrap(), share_real.join("a.txt"));
+        assert_eq!(safe_host_path(&share, share_real.join("sub/x").to_str().unwrap()).unwrap(), share_real.join("sub/x"));
+
+        // outside, however it is spelled
+        for bad in ["../other/secret", "sub/../../other/secret", "/etc/passwd", other.join("secret").to_str().unwrap(), "link-to-file", "link-to-dir/secret", "link-to-dir/new.txt", "link-to-nowhere", "link-to-nowhere/x"] {
+            assert!(safe_host_path(&share, bad).is_err(), "{bad} should be refused");
+        }
+
+        // what other programs obey is found under any name for it, and only inside the project
+        for bad in [".git/hooks/post-commit", ".GIT/config", "sub/.git", "x/.vscode/tasks.json", ".claude/settings.json", ".bashrc", ".Git ./config", "git~1/config", ".g\u{200c}it/config"] {
+            assert!(obeyed(&share, Path::new(bad)).is_some(), "{bad} is obeyed");
+        }
+        assert!(obeyed(&share, &share_real.join(".git/config")).is_some());
+        for fine in ["a.txt", "src/git.rs", ".gitignore", ".github/workflows/ci.yml", ".env.example", "docs/.keep"] {
+            assert_eq!(obeyed(&share, Path::new(fine)), None, "{fine}");
+        }
+        assert_eq!(obeyed(&share.join(".git"), &share_real.join("sub/config")), None, "the project folder's own name does not matter");
+
+        // and the write itself never goes through a link, even one put there after the check
+        assert!(write_host_file(&share.join("link-to-nowhere"), b"x").is_err());
+        assert!(!other.join("not-there-yet").exists(), "nothing was written outside the project folder");
+        assert!(write_host_file(&share.join("link-to-file"), b"x").is_err());
+        assert_eq!(std::fs::read(other.join("secret")).unwrap(), b"s");
+        write_host_file(&share.join("sub/out.txt"), b"ok").unwrap();
+        assert_eq!(std::fs::read(share.join("sub/out.txt")).unwrap(), b"ok");
+        let _ = std::fs::remove_dir_all(&top);
+    }
 }
