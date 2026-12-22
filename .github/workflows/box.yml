@@ -37,7 +37,6 @@ jobs:
           sha256sum image/*/* > /tmp/made.txt
           echo "in the repository:"; cat /tmp/here.txt
           echo "made just now:"; cat /tmp/made.txt
-          dpkg-query -W -f '${Package} ${Version}\n' gcc-13 binutils gcc-13-aarch64-linux-gnu binutils-aarch64-linux-gnu
           cmp /tmp/here.txt /tmp/made.txt && echo "The same, byte for byte."
       - if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

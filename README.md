@@ -318,7 +318,7 @@ What it does not do: a box can still reach public websites, so do not copy secre
 | The `nakedbox` file (Linux x86_64 / arm64) | 7.6 MB / 7.0 MB, the whole OS inside |
 | The built-in OS, packed (x86_64 / arm64) | kernel 2.3 / 2.1 MB + disk 2.7 / 2.6 MB |
 | A new 16 GB box disk on your disk | 8 MB |
-| Tests, on every change | 102 attacks (`tests/e2e_hostile.py`), 112 checks of everyday use on real boxes, 17 of the installer, 58 unit tests. All on Linux, for Intel/AMD and ARM; a Mac runs those that do not need Linux |
+| Tests, on every change | 102 attacks (`tests/e2e_hostile.py`), 112 checks of everyday use on real boxes, 17 of the installer, 59 unit tests. All on Linux, for Intel/AMD and ARM; a Mac runs those that do not need Linux |
 
 Speed, on GitHub's 4-CPU Linux runner with hardware speedup (KVM) and on a 4-CPU cloud machine without it, where every box is emulated. `nakedbox bench` and the tests in `tests/` measure the same things on yours.
 
@@ -375,12 +375,12 @@ python3 tests/e2e_hostile.py     # attacks: what a hostile agent would try
 To rebuild the box itself (kernel, BusyBox, nakedeye, nakedboxd) on Ubuntu 24.04:
 
 ```sh
-sudo os/build.sh deps            # once: compilers
+sudo os/build.sh deps            # once: make, gcc and a few small tools
 os/build.sh                      # both kinds into image/ (or: os/build.sh x86_64, os/build.sh aarch64)
 os/build.sh tab                  # the 32-bit box of the browser tab, into docs/
 ```
 
-You get the files that are in `image/` already, byte for byte: every part is named in `os/build.sh` with its version and checksum. GitHub builds the box again on every change to it and compares.
+You get the files that are in `image/` already, byte for byte: every part, the compilers too, is named in `os/build.sh` with its version and checksum. GitHub builds the box again on every change to it and compares.
 
 The kernel is Ubuntu's Linux 6.8 source with `os/kernel/` and one small patch, `os/linux-nakedbox.patch`. The patch only makes boxes start faster on computers without hardware speedup, and it says why in its comments.
 

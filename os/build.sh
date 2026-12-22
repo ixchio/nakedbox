@@ -34,10 +34,26 @@ EYE_SHA_x86_64=558b5a4791d9c6c228233418666ea9c6f11dd09c2799673d12c85ae7add38a82
 EYE_SHA_aarch64=47effd7b33517116ee3573c7bda028ee5257703c27dae486c928fc3a1e19b1b6
 # the Rust that builds nakedboxd (rustup fetches it when it is not here)
 RUST=1.97.0
+# Ubuntu 24.04's gcc 13.3 and binutils 2.42, for x86_64 and for ARM: another version makes a
+# kernel that works too, but is not the same. They go into the work folder, not into your system.
+TOOLS="
+473138991ceb188c8e2c8f474221d8c60401ea2875a8765847163958b64da60e g/gcc-13/gcc-13-x86-64-linux-gnu_13.3.0-6ubuntu2~24.04.2_amd64.deb
+49ed57cca1eec0b6225f97102a2f2de11f2c634357918d8a1c10e8a999fb2cd0 g/gcc-13/cpp-13-x86-64-linux-gnu_13.3.0-6ubuntu2~24.04.2_amd64.deb
+577669ab6c521d0b874575d0a680b716cbc8bbdcd03840551c61fe249a4b7b4c g/gcc-13/libgcc-13-dev_13.3.0-6ubuntu2~24.04.2_amd64.deb
+bd898cf6c8a202568504ad00b8553c3ccc28fef3a3a3f6bad49c2c616566c79c b/binutils/binutils-x86-64-linux-gnu_2.42-4ubuntu2.12_amd64.deb
+9681352d1e2e9ae04910f27179fcb0a9977dc6aca8100d819edbdfd0c8e51854 b/binutils/libbinutils_2.42-4ubuntu2.12_amd64.deb
+87efe5c972579f2b8a973a4c42abc4b45a190b044b5ecb941d12be89a08b48ba b/binutils/libctf0_2.42-4ubuntu2.12_amd64.deb
+d070d870cbcd601f39c1dda72b7ee38721ae03ae24815d1b656d723a176159e9 b/binutils/libctf-nobfd0_2.42-4ubuntu2.12_amd64.deb
+78361191154e26b78f83ebe2ca6c9eff1edd12ff1ce1a5ed048b6c6187d83c81 b/binutils/libsframe1_2.42-4ubuntu2.12_amd64.deb
+afc0bbc0b4e9bd214934d380b9d2028ecf2888fd976ad7c06bbe9b1f4be08de3 g/gcc-13-cross/gcc-13-aarch64-linux-gnu_13.3.0-6ubuntu2~24.04.2cross1_amd64.deb
+9b9ad9e6c16bf1953f4ceca32f7dfbeaa648db8fa8fcfffe3eb0ace86c9fa6ad g/gcc-13-cross/cpp-13-aarch64-linux-gnu_13.3.0-6ubuntu2~24.04.2cross1_amd64.deb
+e580b964106811c952a0fe39401b36518ca4e651a0306b8d8a9e48cfeb5abc2c g/gcc-13-cross/libgcc-13-dev-arm64-cross_13.3.0-6ubuntu2~24.04.2cross1_all.deb
+422e040beeb38c2f1dd6beaa0b22eed85e16aa7b2fe85d81961a04f1c3f0451c b/binutils/binutils-aarch64-linux-gnu_2.42-4ubuntu2.12_amd64.deb
+"
 
 if [ "${1:-}" = deps ]; then
   apt-get update
-  apt-get install -y gcc make flex bison bc libelf-dev cpio bzip2 gzip patch curl gcc-aarch64-linux-gnu
+  apt-get install -y gcc make flex bison bc libelf-dev cpio bzip2 gzip patch curl
   exit 0
 fi
 mkdir -p "$WORK"
@@ -47,8 +63,6 @@ export LC_ALL=C TZ=UTC SOURCE_DATE_EPOCH=1796083200
 export KBUILD_BUILD_TIMESTAMP="@$SOURCE_DATE_EPOCH" KBUILD_BUILD_USER=nakedbox KBUILD_BUILD_HOST=nakedbox KBUILD_BUILD_VERSION=1
 export RUSTUP_TOOLCHAIN=$RUST
 export RUSTFLAGS="--remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/cargo --remap-path-prefix=$ROOT/guest=/nakedboxd"
-GCC=$(gcc -dumpversion)
-[ "${GCC%%.*}" = 13 ] || echo "os/build.sh: this is gcc $GCC, not Ubuntu 24.04's gcc 13: the kernels will work, but not be the same byte for byte" >&2
 
 # fetch FILE SHA256 ADDRESS...: get it from the first address that has it, and check it
 fetch() {
@@ -64,6 +78,25 @@ fetch() {
     fi
     mv "$file.part" "$file"
   fi
+}
+
+# The compilers of $TOOLS, unpacked into $WORK/tools
+tools() {
+  local T="$WORK/tools" sha deb x
+  if ! echo "$TOOLS" | cmp -s - "$T/.nakedbox-tools"; then
+    rm -rf "$T" "${WORK:?}"/k-* # (nothing that other compilers made is used again)
+    mkdir -p "$T/usr/x86_64-linux-gnu/bin"
+    while read -r sha deb; do
+      [ -n "$deb" ] || continue
+      fetch "$WORK/${deb##*/}" "$sha" "http://archive.ubuntu.com/ubuntu/pool/main/$deb" "$SNAPSHOT/pool/main/$deb"
+      dpkg-deb -x "$WORK/${deb##*/}" "$T"
+    done <<< "$TOOLS"
+    for x in x86_64 aarch64; do ln -sf $x-linux-gnu-gcc-13 "$T/usr/bin/$x-linux-gnu-gcc"; done
+    # (where a gcc looks first for its assembler and linker: the ARM one's are there already)
+    for x in as ld; do ln -sf ../../bin/x86_64-linux-gnu-$x "$T/usr/x86_64-linux-gnu/bin/$x"; done
+    echo "$TOOLS" > "$T/.nakedbox-tools"
+  fi
+  export LD_LIBRARY_PATH="$T/usr/lib/x86_64-linux-gnu"
 }
 
 # Linux 6.8 source with nakedbox's two small changes (os/linux-nakedbox.patch says why)
@@ -103,14 +136,14 @@ busybox() {
 
 # One kind of box: x86_64 or aarch64.
 build() {
-  local A=$1 KARCH CROSS DEB TARGET DLARCH OUT="$ROOT/image/$1" O="$WORK/k-$1"
+  local A=$1 KARCH DEB DLARCH TARGET="$1-unknown-linux-musl" OUT="$ROOT/image/$1" O="$WORK/k-$1"
+  local CROSS="$WORK/tools/usr/bin/$A-linux-gnu-"
   case $A in
-    x86_64) KARCH=x86_64; CROSS=""; DEB=amd64; DLARCH=x86_64; TARGET=x86_64-unknown-linux-musl;;
-    aarch64) KARCH=arm64; CROSS="aarch64-linux-gnu-"; DEB=arm64; DLARCH=arm64; TARGET=aarch64-unknown-linux-musl;;
+    x86_64) KARCH=x86_64; DEB=amd64; DLARCH=x86_64;;
+    aarch64) KARCH=arm64; DEB=arm64; DLARCH=arm64;;
   esac
   mkdir -p "$O" "$OUT"
-  # (the kernel notes which compiler built it: without Ubuntu's package number, which changes)
-  local KMAKE=(make -C "$WORK/linux" O="$O" ARCH="$KARCH" CROSS_COMPILE="$CROSS" CC_VERSION_TEXT="gcc $GCC")
+  local KMAKE=(make -C "$WORK/linux" O="$O" ARCH="$KARCH" CROSS_COMPILE="$CROSS" CC_VERSION_TEXT="gcc 13")
 
   # 1. the kernel: tinyconfig plus what os/kernel/*.config turns on
   "${KMAKE[@]}" tinyconfig >/dev/null
@@ -144,8 +177,10 @@ build() {
   fetch "$EYE" "${!SHA}" "https://github.com/ixchio/nakedeye/releases/download/$NAKEDEYE/nakedeye-linux-$DLARCH"
 
   # 4. nakedboxd, the brain inside the box
-  rustup target add $TARGET >/dev/null
-  (cd "$ROOT/guest" && CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER=aarch64-linux-gnu-gcc cargo build --release --locked --target $TARGET)
+  rustup target add "$TARGET" >/dev/null
+  export CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER="$WORK/tools/usr/bin/x86_64-linux-gnu-gcc"
+  export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER="$WORK/tools/usr/bin/aarch64-linux-gnu-gcc"
+  (cd "$ROOT/guest" && cargo build --release --locked --target "$TARGET")
   local NBD="$ROOT/guest/target/$TARGET/release/nakedboxd"
 
   # 5. the box's files: one cpio archive the kernel unpacks into memory
@@ -180,8 +215,8 @@ tab() {
 
 src
 case "${1:-all}" in
-  all) build x86_64; build aarch64;;
-  x86_64|aarch64) build "$1";;
+  all) tools; build x86_64; build aarch64;;
+  x86_64|aarch64) tools; build "$1";;
   tab) tab;;
   *) echo "usage: os/build.sh [deps|all|x86_64|aarch64|tab]" >&2; exit 2;;
 esac
