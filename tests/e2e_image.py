@@ -124,6 +124,17 @@ check("agent" in t and "no python" in t, "the tiny box is back")
 p.stdin.close()
 p.wait(timeout=60)
 
+# a box without internet: the agent can switch to an image that is here, and downloads none
+p = subprocess.Popen([NB, "mcp", "--no-net", "--share", share], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+rpc("initialize", {"protocolVersion": "2025-06-18", "clientInfo": {"name": "e2e", "version": "1"}, "capabilities": {}})
+t, e = tool("reset", image="busybox:1.36.0-glibc")
+check(e and "no internet" in t and "nakedbox pull docker.io/library/busybox:1.36.0-glibc" in t, "no download for an agent in a box without internet")
+t, e = tool("reset", image=PY)
+t2, e2 = tool("run", command="python3 -c 'print(6 * 7)'")
+check(not e and not e2 and "42" in t2, "but an image that is already here works")
+p.stdin.close()
+p.wait(timeout=60)
+
 # ------------------------------------------------------------------ another registry
 if os.environ.get("NB_TEST_GHCR") == "1":
     GH = "ghcr.io/astral-sh/uv:python3.12-bookworm-slim"

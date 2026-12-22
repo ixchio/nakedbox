@@ -1,0 +1,46 @@
+name: box
+
+# The box's kernel and files are ready-made in image/, and every nakedbox carries them. This
+# makes them again from source on a clean computer, and they must come out the same, byte for
+# byte. So what runs in your box is what this repository says, and nothing else.
+
+on:
+  push:
+    branches: [main]
+    paths: ["os/**", "guest/**", "image/**", ".github/workflows/box.yml"]
+  pull_request:
+    paths: ["os/**", "guest/**", "image/**", ".github/workflows/box.yml"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  rebuild:
+    runs-on: ubuntu-24.04
+    steps:
+      # this repository uses SHA-256 object ids, which actions/checkout does not support yet
+      - name: checkout
+        run: |
+          git init -q --object-format=sha256 .
+          git remote add origin "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}"
+          git fetch -q --depth 1 origin "${{ github.sha }}"
+          git checkout -q FETCH_HEAD
+      - run: sudo os/build.sh deps
+      - name: make the box again
+        run: |
+          sha256sum image/*/* > /tmp/here.txt
+          os/build.sh > /tmp/build.log 2>&1 || { tail -50 /tmp/build.log; exit 1; }
+          tail -12 /tmp/build.log
+      - name: is it the same?
+        run: |
+          sha256sum image/*/* > /tmp/made.txt
+          echo "in the repository:"; cat /tmp/here.txt
+          echo "made just now:"; cat /tmp/made.txt
+          dpkg-query -W -f '${Package} ${Version}\n' gcc-13 binutils gcc-13-aarch64-linux-gnu binutils-aarch64-linux-gnu
+          cmp /tmp/here.txt /tmp/made.txt && echo "The same, byte for byte."
+      - if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: box-made-by-github
+          path: image/
