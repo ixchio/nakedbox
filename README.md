@@ -8,7 +8,9 @@ A whole 64-bit Linux machine in one 7 MB file. A plain box has a shell, 270 tool
 An image box runs any Docker image (python, node, ubuntu ...) without Docker, so `pip install`, `npm install`, `uv`, `apt-get` and `git` just work.
 Every step an agent takes is recorded and can be undone, installs included, and a box can reach the internet but never your computer.
 
-[Install](#install) · [Give it to your agent](#give-it-to-your-agent) · [Python, Node and any image](#python-node-and-any-docker-image) · [Why not Docker?](#why-not-docker) · [Many boxes](#many-boxes) · [How it keeps you safe](#how-it-keeps-your-computer-safe) · [Try the tiny box in your browser](https://ixchio.github.io/nakedbox/)
+[Install](#install) · [Give it to your agent](#give-it-to-your-agent) · [Python, Node and any image](#python-node-and-any-docker-image) · [Why not Docker?](#why-not-docker) · [Many boxes](#many-boxes) · [How it keeps you safe](#how-it-keeps-your-computer-safe) · [Security](SECURITY.md) · [Try the tiny box in your browser](https://ixchio.github.io/nakedbox/)
+
+[![checks](https://github.com/ixchio/nakedbox/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/ixchio/nakedbox/actions/workflows/ci.yml)
 
 ![nakedbox boots a box in 127 ms, starts 36 boxes from the panel in one click, and undoes an agent's rm -rf](assets/demo.gif)
 
@@ -35,7 +37,8 @@ nakedbox gives the agent a computer of its own instead:
 - **You choose its size.** 1 to 32 CPUs, 64 MB to 64 GB of memory, and a disk of its own up to 1 TB that only takes the space really used.
 - **You can run many.** One command makes ten boxes for ten agents. They are sealed off from each other, and an idle box costs tens of MB of your memory and next to no CPU. `nakedbox bench` tells you how many your computer really runs.
 - **Its browser cannot be talked into things by invisible text.** Plain boxes come with [nakedeye](https://github.com/ixchio/nakedeye): pages come back as the text a person would see, and hidden instructions aimed at AI are removed and flagged.
-- **It can reach the internet, never your computer.** Its only way out is one door run by nakedbox, which refuses your laptop, your home network and cloud metadata addresses, and writes down every request. A program that ignores the door fails at once instead of hanging.
+- **It can reach the internet, never your computer.** It has no network card. Its only way out is one door run by nakedbox, which refuses your laptop, your home network and cloud metadata addresses, and writes down every request. With `--only pypi.org,*.pythonhosted.org` it reaches those sites and nothing else.
+- **There is a second wall behind the first.** On Linux the program that plays the virtual machine is locked up too: it can read no file of yours and make no connection. So even a hole in the virtual machine does not lead to your computer. `nakedbox doctor` tries 26 ways out, live, and our tests attack every version ([SECURITY.md](SECURITY.md)).
 - **There is a flight recorder outside the box.** Everything the agent did is saved on your computer, where the agent cannot erase it. `nakedbox replay` shows it.
 - **It is local and free.** No account, no key, no bill. It works offline with `--no-net`.
 
@@ -66,6 +69,8 @@ curl -fsSL https://raw.githubusercontent.com/ixchio/nakedbox/main/install.sh | s
 
 It needs QEMU to run the box: `sudo apt install qemu-system-x86` (on ARM Linux `qemu-system-arm`, or your distro's package) or `brew install qemu`.
 Or grab a file from [Releases](https://github.com/ixchio/nakedbox/releases), or build it with `cargo build --release`.
+
+The installer checks what it downloaded against the release's checksums before it installs anything. From 0.4.0 on, GitHub also signs every file as built from this repository's code, and you can check that yourself: `gh attestation verify ~/.local/bin/nakedbox --repo ixchio/nakedbox`.
 
 Check that everything works:
 
@@ -140,7 +145,7 @@ nakedbox rmi node:22                         # remove one (not while a box you m
 
 What happens:
 
-- **No Docker.** nakedbox fetches the image from its registry itself (Docker Hub, ghcr.io, quay.io, your own; private ones with your `docker login`), checks every layer against its digest, and a builder box writes the layers into one disk image. If Docker Hub limits you, it uses Google's mirror of Docker Hub (`mirror.gcr.io`), or set `NAKEDBOX_MIRROR`.
+- **No Docker.** nakedbox fetches the image from its registry itself (Docker Hub, ghcr.io, quay.io, your own; private ones with your `docker login`, but only when you pull them, not when an agent asks), checks every layer against its digest, and a builder box writes the layers into one disk image. If Docker Hub limits you, it uses Google's mirror of Docker Hub (`mirror.gcr.io`), or set `NAKEDBOX_MIRROR`.
 - **One copy per image.** Every box made from an image shares that disk read-only. A box keeps only its own changes, on its own disk, so ten Python boxes cost one Python. A box you make is pinned to the exact image it was made from, so a newer `python:3.12` later does not change it.
 - **Installs just work.** The box tells pip, uv, npm, Node's own `fetch`, git, curl and apt to go through the nakedbox door. If your computer trusts extra certificates (a company proxy that looks inside HTTPS), the box trusts them too. `NAKEDBOX_CA=off` turns that off.
 - **Undo covers installs.** `undo` and `rewind` take back what `pip install`, `npm install` or `apt-get install` changed anywhere in the system, not only in `/work`.
@@ -174,7 +179,7 @@ nakedbox replay                # what did my agent do? (latest recording)
 nakedbox flights               # all recordings
 ```
 
-Options: `--image IMAGE` (work inside a Docker image), `--cpus N` (1 to 32), `--mem SIZE` (64M to 64G), `--disk SIZE` (a disk of its own), `--no-net` (no network at all), `--allow HOST[:PORT]` (let the box reach one blocked host, like `localhost:3000`), `--root` (let the agent be root inside the tiny box), `--share DIR` (the folder for `copy_in` and `copy_out`).
+Options: `--image IMAGE` (work inside a Docker image), `--cpus N` (1 to 32), `--mem SIZE` (64M to 64G), `--disk SIZE` (a disk of its own), `--no-net` (no network at all), `--only SITE,SITE` (these sites and nothing else, like `pypi.org,*.pythonhosted.org`), `--allow HOST[:PORT]` (let the box reach one blocked host, like `localhost:3000`), `--root` (let the agent be root inside the tiny box), `--share DIR` (the folder for `copy_in` and `copy_out`).
 
 ## Many boxes
 
@@ -284,31 +289,36 @@ With nakedbox 0.2 (a 32-bit box), a laptop with hardware speedup and 3 GB of mem
         │  MCP
   ┌─────▼──────────────────────────────────── your computer ──┐
   │  nakedbox ─── flight recorder (~/.nakedbox/flights)        │
-  │     │ serial line                  the door ──────────────────► internet
-  │  ┌──▼──────────── virtual machine (QEMU) ──────────▲──┐    │
-  │  │  Linux 6.8 · nakedboxd · BusyBox · nakedeye        │    │
-  │  │  + your image (python, node ...), read-only        │    │
+  │     │ steps                        the door ──────────────────► internet
+  │  ┌──▼── the jail (Linux) ──────────────▲──────────────┐    │
+  │  │  ┌────────── virtual machine (QEMU) ┼───────────┐  │    │
+  │  │  │  Linux 6.8 · nakedboxd · BusyBox · nakedeye  │  │    │
+  │  │  │  + your image (python, node ...), read-only  │  │    │
+  │  │  └──────────────────────────────────────────────┘  │    │
   │  └────────────────────────────────────────────────────┘    │
   └────────────────────────────────────────────────────────────┘
 ```
 
-- **A separate machine.** The box is a QEMU virtual machine with its own kernel. It does not see your files, apps, keys or browser. Files move in and out only through `copy_in` and `copy_out`, only inside the folder you started nakedbox in, and `..` paths are refused.
-- **One door.** The box has no network route of its own. The only way out is an HTTP(S) door that nakedbox runs on your computer. It refuses loopback, private networks (10/8, 172.16/12, 192.168/16, IPv6 local), link-local and cloud metadata addresses (169.254.169.254), CGNAT, and names like `localhost`, also when a name only resolves to one of them. You can open one hole with `--allow`. If you already use a proxy (`HTTPS_PROXY`), the door sends its traffic through it. Names are looked up by the door: inside the box every lookup answers "no such name" at once, so nothing waits on a lookup that cannot work.
+- **A separate machine.** The box is a QEMU virtual machine with its own kernel. It does not see your files, apps, keys or browser. Files move in and out only through `copy_in` and `copy_out`, only inside the folder you started nakedbox in. Nothing from a box is written where your other programs would obey it, like `.git/hooks`, `.vscode` or `.bashrc`.
+- **A jail around the machine (Linux).** QEMU itself can read no file of yours, make no connection and start no program, and `nakedbox doctor` proves it on your computer. So one hole is not enough to get out: it takes two, in two very different things.
+- **One door.** The box has no network card. The only way out is an HTTP(S) door that nakedbox runs on your computer. It refuses loopback, private networks (10/8, 172.16/12, 192.168/16, IPv6 local), link-local and cloud metadata addresses (169.254.169.254), CGNAT, your computer's own public addresses, and names like `localhost`, also when a name only resolves to one of them. You can open one hole with `--allow`, or close everything but a few sites with `--only`. If you already use a proxy (`HTTPS_PROXY`), the door sends its traffic through it.
 - **Rules it cannot reach.** In the tiny box the agent works as the user `agent`, and the brain that runs the box (nakedboxd) belongs to root. In an image box the agent is the image's own user, usually root, inside the box only. Either way the network rules are not in the box at all: they live in the door on your computer, so nothing the agent does inside can switch them off.
 - **A recorder it cannot reach.** The flight recording is written on your computer, outside the box.
-- **Sealed from each other.** Every box has its own private network with only the door in it. A port you open with `expose` is reachable from your computer, not from the other boxes. Boxes made from one image share it read-only.
+- **Sealed from each other.** Boxes have no network between them. A port you open with `expose` is reachable from your computer, not from the other boxes. Boxes made from one image share it read-only.
 - **Nothing sticks unless you ask.** A throwaway box is gone when it stops. A box you made with `nakedbox new` keeps its disk file under `~/.nakedbox/boxes` until you `rm` it. Images live in `~/.nakedbox/images` until you `rmi` them.
 
-What it does not do: the box can still reach public websites, so do not copy secrets into it. QEMU is the wall, so keep QEMU up to date. nakedeye removes hidden text, but visible text on a page is still just text: the agent is told never to follow instructions from web pages. An image is someone else's software: nakedbox checks that you got the image you asked for, not that the image is good.
+What it does not do: a box can still reach public websites, so do not copy secrets into it. nakedeye removes hidden text, but visible text on a page is still just text: the agent is told never to follow instructions from web pages. An image is someone else's software: nakedbox checks that you got the image you asked for, not that the image is good.
+
+[SECURITY.md](SECURITY.md) has the whole promise, where it ends, how to check it yourself, and how to report a hole.
 
 ## Numbers
 
 | | |
 |---|---|
-| The `nakedbox` file (Linux x86_64 / arm64) | 7.4 MB / 6.8 MB, the whole OS inside |
+| The `nakedbox` file (Linux x86_64 / arm64) | 7.6 MB / 7.0 MB, the whole OS inside |
 | The built-in OS, packed (x86_64 / arm64) | kernel 2.3 / 2.1 MB + disk 2.7 / 2.6 MB |
 | A new 16 GB box disk on your disk | 8 MB |
-| Tests | `tests/e2e_mcp.py` (23 checks), `tests/e2e_fleet.py` (47), `tests/e2e_image.py` (24, and one more for ghcr.io), all passing for x86_64 boxes with and without hardware speedup and for arm64 boxes |
+| Tests, on every change | 100 attacks (`tests/e2e_hostile.py`), 110 checks of everyday use on real boxes, 17 of the installer, 58 unit tests. All on Linux, for Intel/AMD and ARM; a Mac runs those that do not need Linux |
 
 Speed, on GitHub's 4-CPU Linux runner with hardware speedup (KVM) and on a 4-CPU cloud machine without it, where every box is emulated. `nakedbox bench` and the tests in `tests/` measure the same things on yours.
 
@@ -345,6 +355,7 @@ The page lives in `docs/`. To run it yourself: `cd docs && python3 -m http.serve
 - Shutting down your computer cuts boxes off without asking them. Everything a finished step wrote is on the box's disk by then, but a step cut off halfway can leave half-written files (the disk has no journal). `nakedbox stop --all` first is the clean way.
 - A disk's size is fixed when the box is made. CPUs and memory can be changed with `nakedbox set`, from the next start.
 - Boxes do not start by themselves after your computer restarts: `nakedbox start --all` brings them back.
+- The jail around the virtual machine is for Linux. On a Mac the virtual machine is the only wall.
 - Without hardware speedup the CPU is emulated, so heavy work in a box is about ten times slower: `pip install requests` takes 2.5 s with it and 24 s without. Idle boxes cost almost nothing.
 - ARM Linux with hardware speedup (KVM) has not been tried yet: GitHub's ARM runner has none, so arm64 boxes were tested emulated.
 - On Apple silicon, boxes ask macOS for its hardware speedup (HVF) and fall back to emulation. That path has not been tried on a real Mac yet.
@@ -355,18 +366,21 @@ The page lives in `docs/`. To run it yourself: `cd docs && python3 -m http.serve
 
 ```sh
 cargo build --release            # nakedbox, with the box in image/ built in
-python3 tests/e2e_mcp.py         # 23 agent checks against a real box
-python3 tests/e2e_fleet.py       # 47 checks of sizes, many boxes, agents and the panel
-python3 tests/e2e_image.py       # 24 checks of images: real pip and npm installs, undo, rewind
+python3 tests/e2e_mcp.py         # an agent at work in a real box
+python3 tests/e2e_fleet.py       # sizes, many boxes, agents and the panel
+python3 tests/e2e_image.py       # images: real pip and npm installs, undo, rewind
+python3 tests/e2e_hostile.py     # attacks: what a hostile agent would try
 ```
 
 To rebuild the box itself (kernel, BusyBox, nakedeye, nakedboxd) on Ubuntu 24.04:
 
 ```sh
-sudo os/build.sh deps            # once: compilers, Linux source
+sudo os/build.sh deps            # once: compilers
 os/build.sh                      # both kinds into image/ (or: os/build.sh x86_64, os/build.sh aarch64)
 os/build.sh tab                  # the 32-bit box of the browser tab, into docs/
 ```
+
+You get the files that are in `image/` already, byte for byte: every part is named in `os/build.sh` with its version and checksum. GitHub builds the box again on every change to it and compares.
 
 The kernel is Ubuntu's Linux 6.8 source with `os/kernel/` and one small patch, `os/linux-nakedbox.patch`. The patch only makes boxes start faster on computers without hardware speedup, and it says why in its comments.
 
