@@ -384,7 +384,8 @@ def wall(p):
     # it was handed exactly the sockets named in its own settings, and nothing else of nakedbox's
     named = {int(x) for a in seen["args"] for x in re.findall(r"\bfd=(\d+)", a)}
     std = {"0", "1", "2"}
-    extra = {k: v for k, v in seen["fds"].items() if k not in std and int(k) not in named and "/proc/" not in v}
+    # (Python opens libraries of its own)
+    extra = {k: v for k, v in seen["fds"].items() if k not in std and int(k) not in named and not v.startswith(("/proc/", "/usr/lib"))}
     p.check(len(named) >= 3 and not extra, f"it holds only the {len(named)} lines it was given (nothing else of nakedbox's is open in it)", (named, seen["fds"]))
     p.check(not any("netdev" in a or "hostfwd" in a or "guestfwd" in a for a in seen["args"]), "the box has no network card to attack", seen["args"])
 
@@ -500,7 +501,8 @@ def door(p):
         p.nb("run", "--box", "net2", "--timeout", "60", f"i=0; while [ $i -lt 120 ]; do (printf 'CONNECT localhost:{deaf.port} HTTP/1.1\\r\\n\\r\\n'; sleep 3) | timeout 2 nc 10.0.2.100 3128 >/dev/null 2>&1 & i=$((i+1)); done; wait")
     t = time.time()
     r = p.nb("run", "--box", "net2", "--timeout", "60", ask_script([f"GET http://localhost:{P}/after HTTP/1.1\r\n\r\n"]))
-    p.check(len(deaf.held) == 240 and SECRET in r.stdout and time.time() - t < 20, f"240 connections to a site that never answers do not use up the box's places at the door ({time.time() - t:.1f} s to the next answer)", (len(deaf.held), r.stdout, r.stderr))
+    # (it has 128 places. On a fast computer a few of the second 120 give up before one is free.)
+    p.check(len(deaf.held) > 200 and SECRET in r.stdout and time.time() - t < 20, f"{len(deaf.held)} connections to a site that never answers do not use up the box's places at the door ({time.time() - t:.1f} s to the next answer)", (len(deaf.held), r.stdout, r.stderr))
 
 
 # ---------------------------------------------------------------------------- inside
@@ -517,8 +519,9 @@ def inside(p):
         took = time.time() - t
         p.check(not err and "still-here" in text and took < within, f"{what} (next answer after {took:.1f} s)", text)
 
-    m.tool("write_file", path="/work/keep.txt", content="keep me")
-    m.tool("checkpoint", name="good")
+    text, err = m.tool("write_file", path="/work/keep.txt", content="keep me")
+    text2, err2 = m.tool("checkpoint", name="good")
+    p.check(not err and not err2, "(control) a box with a file and a checkpoint", (text, text2))
 
     # odd file names, while the box is quiet
     text, err = m.tool("run", command=r"""cd /work && mkdir -p odd && cd odd && touch -- "$(printf 'a\nb')" "$(printf 'esc\033]0;gone\007')" '-rf' "$(printf '\377\376')" ' ' '$(id)' '`id`' "it's" '"' ; ls | wc -l""")
@@ -559,6 +562,11 @@ def inside(p):
     p.check("fill" not in text.split("exit code")[0].replace("/work/fill", "") and "room" in text, "and undo gives the room back", text)
     m.tool("run", command="b() { b | b & }; b; sleep 2; echo", timeout_seconds=10)
     alive("a fork bomb does not stop the box")
+    m.tool("run", command="b() { b | b & }; b; sleep 2; echo", timeout_seconds=10)
+    m.tool("undo")
+    text, err = m.tool("run", command="echo left: $(ls /proc | grep -c '^[0-9]')")
+    left = re.search(r"left: (\d+)", text)
+    p.check(left and int(left.group(1)) < 150, "and undo ends one that is still going", text)
     text, err = m.tool("reset")
     text, err = m.tool("run", command="ls /work | wc -l; ps | wc -l")
     p.check(not err and text.splitlines()[1].strip() == "0", "and reset ends all of it", text)

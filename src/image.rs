@@ -4,6 +4,7 @@
 
 use std::fs;
 use std::io::Write;
+use std::os::fd::AsRawFd;
 use std::path::PathBuf;
 
 #[cfg(target_arch = "x86_64")]
@@ -58,6 +59,13 @@ pub fn private_dir(d: &std::path::Path) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Wait until this lock file is free, and hold it until what comes back is dropped.
+pub fn lock(p: &std::path::Path) -> Result<fs::File, String> {
+    let f = fs::OpenOptions::new().create(true).truncate(false).write(true).open(p).map_err(|e| format!("{}: {e}", p.display()))?;
+    unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX) };
+    Ok(f)
+}
+
 /// Write the kernel and disk to the cache folder once (unpacked, so a box starts without
 /// unpacking anything), and return their paths.
 pub fn ensure() -> Result<(PathBuf, PathBuf), String> {
@@ -70,8 +78,15 @@ pub fn ensure() -> Result<(PathBuf, PathBuf), String> {
     let kgz = KERNEL.starts_with(&[0x1f, 0x8b]);
     for (p, src, gz) in [(&k, KERNEL, kgz), (&i, INITRD_GZ, true)] {
         let want = if gz { gz_size(src) } else { src.len() as u64 };
-        let ok = fs::metadata(p).map(|m| m.len() == want).unwrap_or(false);
-        if !ok {
+        let there = || fs::metadata(p).map(|m| m.len() == want).unwrap_or(false);
+        if there() {
+            continue;
+        }
+        // Many boxes may start for the first time at once. One of them writes the file and the
+        // others wait for it: the jail lets a box's QEMU open this very file, so a good one must
+        // never be replaced by another, not even by its twin.
+        let _one_at_a_time = lock(&dir.join(".lock"))?;
+        if !there() {
             let owned;
             let data: &[u8] = if gz {
                 owned = gunzip(src)?;

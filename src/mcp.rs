@@ -451,6 +451,9 @@ impl Sess {
                     format!("killed by signal {}", v["signal"])
                 };
                 t.push_str(&format!("{head} · {} ms · step {}\n", v["ms"], v["step"]));
+                if let Some(n) = v["stopped_first"].as_u64() {
+                    t.push_str(&format!("(the box was full of programs that earlier steps had left running, so {n} of them were stopped first)\n"));
+                }
                 let out = v["stdout"].as_str().unwrap_or("");
                 let err = v["stderr"].as_str().unwrap_or("");
                 if !out.is_empty() {

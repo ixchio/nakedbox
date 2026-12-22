@@ -247,7 +247,13 @@ def main():
     pp.wait(timeout=10)
     check(boxes()["panel-1"]["state"] == "running", "boxes keep running after the panel closes")
 
-    print("\n8. clean up")
+    print("\n8. many at once, where nakedbox never ran before")
+    fresh = dict(ENV, XDG_CACHE_HOME=os.path.join(HOME, "cache"))
+    many = [subprocess.Popen([NB, "run", "--mem", "128M", "echo box-ok"], env=fresh, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True) for _ in range(12)]
+    said = [p.communicate(timeout=120)[0] for p in many]
+    check(all("box-ok" in s for s in said), "12 boxes that start at the same moment all start", [s for s in said if "box-ok" not in s][:2])
+
+    print("\n9. clean up")
     r = nb("rm", "--all")
     check(r.returncode == 0 and boxes() == {}, "rm --all deletes every box", r.stdout + r.stderr)
     time.sleep(1)

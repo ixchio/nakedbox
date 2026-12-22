@@ -1563,6 +1563,9 @@ pub fn cmd_run_in(name: &str, cmd: &str, timeout: f64, root: bool) -> i32 {
     }
     match guest(name, req, timeout + 30.0, "you (nakedbox run)") {
         Ok((v, _)) => {
+            if let Some(n) = v["stopped_first"].as_u64() {
+                eprintln!("nakedbox: the box was full of programs that earlier commands had left running, so {n} of them were stopped first");
+            }
             crate::emit(v["stdout"].as_str().unwrap_or(""), v["stderr"].as_str().unwrap_or(""));
             if v["timed_out"] == json!(true) {
                 eprintln!("nakedbox: stopped after {timeout} s");

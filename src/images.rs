@@ -9,7 +9,6 @@ use crate::vm::{self, Opts};
 use serde_json::{json, Value};
 use std::fs;
 use std::io::{IsTerminal, Write};
-use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -90,18 +89,13 @@ pub fn base_for(o: &Opts) -> Result<Base, String> {
 }
 
 /// One pull of one name at a time (another nakedbox may be pulling it right now).
-struct PullLock(#[allow(dead_code)] fs::File);
-
-fn pull_lock(r: &Ref) -> Result<PullLock, String> {
+fn pull_lock(r: &Ref) -> Result<fs::File, String> {
     let mut h: u32 = 2166136261;
     for b in r.full().bytes() {
         h ^= b as u32;
         h = h.wrapping_mul(16777619);
     }
-    let p = images_dir().join(format!(".lock-{h:08x}"));
-    let f = fs::OpenOptions::new().create(true).truncate(false).write(true).open(&p).map_err(|e| format!("{}: {e}", p.display()))?;
-    unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX) };
-    Ok(PullLock(f))
+    crate::image::lock(&images_dir().join(format!(".lock-{h:08x}")))
 }
 
 // ------------------------------------------------------------------ telling you how it goes

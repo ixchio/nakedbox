@@ -27,20 +27,20 @@ BUSYBOX=1.36.1-6ubuntu3.1
 BB_SHA_amd64=944b2728f53ceb3916cec2c962873c9951e612408099601751db2a0a5d81e0ed
 BB_SHA_arm64=d96535e0402c011e0ee43449799df2f4504d44b842e4f2b3a6cbc845508eaafc
 BB_SHA_i386=39c410d5bc570ce2a4e14055bcf021afbae75bc0efe850634138234828b3416a
-SNAPSHOT=https://snapshot.ubuntu.com/ubuntu/20261222T000000Z
+SNAPSHOT=https://snapshot.ubuntu.com/ubuntu/20261222T060000Z
 # the nakedeye release files the box carries (github.com/ixchio/nakedeye)
 NAKEDEYE=v0.3.0
 EYE_SHA_x86_64=558b5a4791d9c6c228233418666ea9c6f11dd09c2799673d12c85ae7add38a82
 EYE_SHA_aarch64=47effd7b33517116ee3573c7bda028ee5257703c27dae486c928fc3a1e19b1b6
 # the Rust that builds nakedboxd (rustup fetches it when it is not here)
 RUST=1.97.0
-mkdir -p "$WORK"
 
 if [ "${1:-}" = deps ]; then
   apt-get update
   apt-get install -y gcc make flex bison bc libelf-dev cpio bzip2 gzip patch curl gcc-aarch64-linux-gnu
   exit 0
 fi
+mkdir -p "$WORK"
 
 # what would otherwise differ from one build to the next
 export LC_ALL=C TZ=UTC SOURCE_DATE_EPOCH=1796083200

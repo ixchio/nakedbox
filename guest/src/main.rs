@@ -20,7 +20,7 @@ mod unpack;
 
 use serde_json::{json, Value};
 use snap::{Changes, Layout, Snaps, Tree, KEEP_STEPS};
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::ffi::CString;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read, Write};
@@ -409,6 +409,7 @@ impl State {
     /// Run `f` as a numbered step: checkpoint before, report changed files after.
     fn step<F: FnOnce(&State) -> Result<Value, String>>(&self, what: Value, f: F) -> Result<Value, String> {
         let _g = self.step_lock.lock().unwrap();
+        let cleared = make_room(self);
         let (n, pre, drift) = {
             let mut s = self.snaps.lock().unwrap();
             s.step += 1;
@@ -427,6 +428,9 @@ impl State {
             s.diff(&pre, &post)
         };
         let mut entry = json!({"step": n, "ms": t0.elapsed().as_millis() as u64, "changes": ch.short()});
+        if cleared > 0 {
+            entry["stopped_first"] = json!(cleared);
+        }
         if let Value::Object(m) = &what {
             for (k, v) in m {
                 entry[k] = v.clone();
@@ -436,6 +440,9 @@ impl State {
             Ok(mut v) => {
                 v["step"] = json!(n);
                 v["changes"] = ch.json();
+                if cleared > 0 {
+                    v["stopped_first"] = json!(cleared);
+                }
                 if let Some(d) = drift.filter(|d: &Changes| !d.is_empty()) {
                     v["background_changes"] = d.json();
                     entry["background_changes"] = json!(d.short());
@@ -553,6 +560,9 @@ fn helper_cmd(st: &State, args: &[&str]) -> Command {
 
 fn op_read(st: &State, r: &Value) -> Result<Value, String> {
     let path = st.resolve(s(r, "path").ok_or("path is required")?);
+    if let Ok(_g) = st.step_lock.try_lock() {
+        make_room(st);
+    }
     let max = r.get("max_bytes").and_then(|v| v.as_u64()).unwrap_or(4 << 20).min(64 << 20);
     let o = helper_cmd(st, &["--helper-read", &path, &max.to_string()]).stdin(Stdio::null()).output().map_err(|e| e.to_string())?;
     if !o.status.success() {
@@ -599,15 +609,15 @@ fn op_write(st: &State, r: &Value) -> Result<Value, String> {
     })
 }
 
-/// The agent's programs: everything living in its view of the box (the browser and the box's
-/// own machinery live outside it).
-fn agent_pids(st: &State) -> Vec<(u32, u64)> {
+/// The agent's programs, but for those in `known`: everything living in its view of the box
+/// (the browser and the box's own machinery live outside it).
+fn agent_pids(st: &State, known: &HashSet<u32>) -> Vec<(u32, u64)> {
     let me = std::process::id();
     let mut v = vec![];
     if let Ok(rd) = fs::read_dir("/proc") {
         for e in rd.flatten() {
             let Some(pid) = e.file_name().to_str().and_then(|s| s.parse::<u32>().ok()) else { continue };
-            if pid == me || pid == 1 {
+            if pid == me || pid == 1 || known.contains(&pid) {
                 continue;
             }
             let mine = match &st.ns {
@@ -624,16 +634,48 @@ fn agent_pids(st: &State) -> Vec<(u32, u64)> {
     v
 }
 
+/// Stop the agent's programs that started at `t` or later. One that starts copies of itself
+/// all the time is faster than any single look at the list, so they are all held still first,
+/// until a look finds nobody new, and only then ended.
 fn kill_after(st: &State, t: u64) -> usize {
     let bpid = st.browser_pid.load(Ordering::SeqCst);
-    let mut n = 0;
-    for (pid, start) in agent_pids(st) {
-        if start >= t && pid != bpid {
-            unsafe {
-                libc::kill(pid as i32, libc::SIGKILL);
-            }
-            n += 1;
+    let mut held = HashSet::new();
+    for _ in 0..100 {
+        let new: Vec<u32> = agent_pids(st, &held).into_iter().filter(|(pid, start)| *start >= t && *pid != bpid).map(|(pid, _)| pid).collect();
+        if new.is_empty() {
+            break;
         }
+        for pid in new {
+            unsafe { libc::kill(pid as i32, libc::SIGSTOP) };
+            held.insert(pid);
+        }
+    }
+    for pid in &held {
+        unsafe { libc::kill(*pid as i32, libc::SIGKILL) };
+    }
+    held.len()
+}
+
+/// A script that starts itself over and over fills the box with programs until nothing new can
+/// start, not even the agent's next step. So when the box is nearly full of them, the agent's
+/// are stopped before that step (and it is told). Says how many.
+fn make_room(st: &State) -> usize {
+    let number = |p: &str| fs::read_to_string(p).ok().and_then(|s| s.trim().parse::<u64>().ok()).unwrap_or(32768);
+    let full = || {
+        let mut i: libc::sysinfo = unsafe { std::mem::zeroed() };
+        unsafe { libc::sysinfo(&mut i) };
+        // (one user may have half of what the box can hold, and never more than there are numbers)
+        let most = (number("/proc/sys/kernel/threads-max") / 2).min(number("/proc/sys/kernel/pid_max"));
+        i.procs as u64 * 4 > most * 3
+    };
+    if !full() {
+        return 0;
+    }
+    let n = kill_after(st, 0);
+    // (it takes them a moment to go)
+    let until = Instant::now() + Duration::from_secs(10);
+    while full() && Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(10));
     }
     n
 }
