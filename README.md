@@ -76,10 +76,11 @@ Check that everything works:
 
 ```
 $ nakedbox doctor
-nakedbox 0.3.0
+nakedbox 0.4.0
   QEMU: /usr/bin/qemu-system-x86_64 (QEMU emulator version 10.2.1 (Debian 1:10.2.1+ds-1ubuntu3.4))
   speed: hardware speedup (KVM)
-  test boot: ok in 206 ms
+  second wall: on: files (Landlock 8), sockets and other programs (seccomp); 26 of 26 break-out tries were stopped just now
+  test boot: ok in 237 ms
   Linux 6.8.12
   hello from the box
 
@@ -244,38 +245,37 @@ It starts boxes in waves until your computer runs out of room or it reaches `--m
 On GitHub's 4-CPU Linux runner with 16 GB of memory and hardware speedup:
 
 ```
-nakedbox bench · this computer: 4 CPUs, 15.6 GB memory (14.5 GB free), hardware speedup
-box size: 1 CPU, 256 MB memory, files in memory · up to 50 boxes, 4 at a time, keeping 1.6 GB of memory free for you
+nakedbox bench · this computer: 4 CPUs, 15.3 GB memory (13.8 GB free), hardware speedup
+box size: 1 CPU, 256 MB memory, files in memory · up to 50 boxes, 4 at a time, keeping 1.5 GB of memory free for you
 
-one box: started in 168 ms, a step takes 4 ms, a small CPU job 35 ms
+one box: started in 181 ms, a step takes 4 ms, a small CPU job 34 ms
 
   boxes   memory taken    idle CPU each    one step (others       all step at once
            (all boxes)                            sit idle)      (slowest of them)
-      1          64 MB             0.3%                4 ms                   5 ms
-      5         276 MB             0.0%                5 ms                  14 ms
-      9         450 MB             0.0%                5 ms                  22 ms
-     13         622 MB             0.0%                5 ms                  28 ms
-     17         795 MB             0.0%                4 ms                  34 ms
-     21         967 MB             0.1%                4 ms                  41 ms
-     25         1.1 GB             0.1%                4 ms                  47 ms
-     29         1.3 GB             0.0%                4 ms                  53 ms
-     33         1.5 GB             0.1%                4 ms                  62 ms
-     37         1.7 GB             0.1%                4 ms                  77 ms
-     41         2.0 GB             0.0%                5 ms                  95 ms
-     45         2.2 GB             0.0%                4 ms                  85 ms
-     49         2.5 GB             0.0%                4 ms                  93 ms
-     50         2.5 GB             0.0%                4 ms                  92 ms
+      1          63 MB             0.3%                4 ms                   4 ms
+      5         271 MB             0.1%                4 ms                  17 ms
+      9         441 MB             0.1%                5 ms                  20 ms
+     13         608 MB             0.1%                4 ms                  27 ms
+     17         778 MB             0.1%                5 ms                  34 ms
+     21         941 MB             0.0%                4 ms                  38 ms
+     25         1.1 GB             0.0%                4 ms                  45 ms
+     29         1.2 GB             0.0%                4 ms                  51 ms
+     33         1.4 GB             0.1%                4 ms                  64 ms
+     37         1.6 GB             0.1%                5 ms                  81 ms
+     41         1.7 GB             0.1%                4 ms                  93 ms
+     45         1.9 GB             0.1%                4 ms                 100 ms
+     49         2.1 GB             0.1%                4 ms                  99 ms
+     50         2.1 GB             0.0%                4 ms                 122 ms
 
 Result: 50 boxes ran at the same time on this computer, every one of them answering.
-  · each box took about 52 MB of your memory (its limit was 256 MB: a box only takes what it uses)
+  · each box took about 44 MB of your memory (its limit was 256 MB: a box only takes what it uses)
   · while idle, each box used 0.0% of one CPU
-  · boxes started in 233 ms each (median)
+  · boxes started in 232 ms each (median)
   · with all 50 running, a step in one box took 4 ms (alone: 4 ms)
-  · when all 50 took a step at the very same moment, the slowest answered in 92 ms
-  · a small CPU job took 35 ms alone and 824 ms (slowest 879 ms) when all 50 ran it at once on 4 CPUs
+  · when all 50 took a step at the very same moment, the slowest answered in 122 ms
+  · a small CPU job took 34 ms alone and 640 ms (slowest 690 ms) when all 50 ran it at once on 4 CPUs
 Stopped at 50 because that is the --max (50); try nakedbox bench --max 100 to push further.
-By memory alone, about 255 idle boxes like these would fit (an estimate from the numbers above; boxes doing heavy work need more).
-All bench boxes are gone again.
+By memory alone, about 288 idle boxes like these would fit (an estimate from the numbers above; boxes doing heavy work need more).
 ```
 
 Without hardware speedup every box is emulated and still works: on a 4-CPU cloud machine boxes started in 1.0 s and took about 81 MB each, and GitHub's ARM runner (which has no speedup) also ran 50 emulated boxes at once, about 86 MB each.
@@ -318,7 +318,7 @@ What it does not do: a box can still reach public websites, so do not copy secre
 | The `nakedbox` file (Linux x86_64 / arm64) | 7.6 MB / 7.0 MB, the whole OS inside |
 | The built-in OS, packed (x86_64 / arm64) | kernel 2.3 / 2.1 MB + disk 2.7 / 2.6 MB |
 | A new 16 GB box disk on your disk | 8 MB |
-| Tests, on every change | 100 attacks (`tests/e2e_hostile.py`), 110 checks of everyday use on real boxes, 17 of the installer, 58 unit tests. All on Linux, for Intel/AMD and ARM; a Mac runs those that do not need Linux |
+| Tests, on every change | 102 attacks (`tests/e2e_hostile.py`), 112 checks of everyday use on real boxes, 17 of the installer, 58 unit tests. All on Linux, for Intel/AMD and ARM; a Mac runs those that do not need Linux |
 
 Speed, on GitHub's 4-CPU Linux runner with hardware speedup (KVM) and on a 4-CPU cloud machine without it, where every box is emulated. `nakedbox bench` and the tests in `tests/` measure the same things on yours.
 
@@ -327,7 +327,7 @@ Speed, on GitHub's 4-CPU Linux runner with hardware speedup (KVM) and on a 4-CPU
 | A plain box from start to ready | about 0.2 s | 1.0 s |
 | An image box from start to ready (python, node) | 0.33 s | 1.8 to 2.3 s |
 | One step in a box (`echo ok`) | 4 ms | about 40 ms |
-| Memory an idle box takes on your computer | about 52 MB (plain), 100 MB (image) | about 80 MB (plain), 150 to 360 MB (image) |
+| Memory an idle box takes on your computer | about 44 MB (plain), 100 MB (image) | about 80 MB (plain), 150 to 360 MB (image) |
 
 A box's memory limit is only an upper bound: it takes what it uses and hands back what it stops using.
 

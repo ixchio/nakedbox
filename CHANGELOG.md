@@ -40,6 +40,7 @@ The trust release: a second wall around every box, attacks that run on every cha
 - Image layers packed by Podman or Buildah as many small zstd frames were cut off after the first one.
 - A damaged image layer that ends too early was taken for a complete one.
 - A box cannot fill your disk with its log of requests, its recording or its console any more.
+- A script that starts itself over and over (a fork bomb) no longer blocks every step after it: the box stops what was left running and says so.
 
 ## 0.3.0 (16 December 2026)
 
