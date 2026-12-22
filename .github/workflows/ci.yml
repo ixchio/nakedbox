@@ -4,8 +4,42 @@ on:
   push:
     branches: [main]
   pull_request:
+  schedule:
+    # every Monday: a hole found in a library since the last change shows up here
+    - cron: "17 5 * * 1"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  # the quick checks: known mistakes in the code, known holes in the libraries, the installer
+  checks:
+    runs-on: ubuntu-latest
+    steps:
+      # this repository uses SHA-256 object ids, which actions/checkout does not support yet
+      - &checkout
+        name: checkout
+        shell: bash
+        run: |
+          git init -q --object-format=sha256 .
+          git remote add origin "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}"
+          git fetch -q --depth 1 origin "${{ github.sha }}"
+          git checkout -q FETCH_HEAD
+      - run: cargo clippy --release --locked --all-targets -- -D warnings
+      - run: cd guest && cargo clippy --release --locked --all-targets -- -D warnings
+      - run: shellcheck install.sh os/build.sh os/mkinitramfs.sh
+      - name: the installer, with good and bad downloads
+        run: python3 tests/test_install.py
+      - name: known holes in the libraries (rustsec.org)
+        run: |
+          cargo install cargo-audit --locked
+          cargo audit --deny warnings
+          cd guest && cargo audit --deny warnings
+
   test:
     strategy:
       fail-fast: false
@@ -16,15 +50,9 @@ jobs:
           - { os: ubuntu-24.04-arm, qemu: qemu-system-arm }
     runs-on: ${{ matrix.os }}
     steps:
-      # this repository uses SHA-256 object ids, which actions/checkout does not support yet
-      - name: checkout
-        shell: bash
-        run: |
-          git init -q --object-format=sha256 .
-          git remote add origin "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}"
-          git fetch -q --depth 1 origin "${{ github.sha }}"
-          git checkout -q FETCH_HEAD
-      - name: qemu with hardware speedup (when the runner has it)
+      - *checkout
+      - &qemu
+        name: qemu with hardware speedup (when the runner has it)
         run: |
           # one broken extra apt source on the runner image (packages.microsoft.com on ubuntu 26.04)
           # must not block the install: the ubuntu archive itself still updates
@@ -40,7 +68,7 @@ jobs:
       - run: cd guest && cargo test --release --locked
       - run: cargo build --release --locked
       - run: ls -l target/release/nakedbox
-      - run: ./target/release/nakedbox doctor
+      - run: ./target/release/nakedbox doctor --verbose
       - run: ./target/release/nakedbox run 'uname -a; nakedeye --version'
       - name: agent checks (MCP), including real websites
         env:
@@ -69,3 +97,45 @@ jobs:
           python3 tests/e2e_mcp.py target/release/nakedbox
           python3 tests/e2e_fleet.py target/release/nakedbox
           ./target/release/nakedbox bench --max 24
+
+  # what a hostile agent would try, and boxes from the last release
+  attacks:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-latest, qemu: qemu-system-x86 }
+          - { os: ubuntu-24.04, qemu: qemu-system-x86 }
+          - { os: ubuntu-24.04-arm, qemu: qemu-system-arm }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - *checkout
+      - *qemu
+      - run: cargo build --release --locked
+      - name: attacks
+        run: python3 tests/e2e_hostile.py target/release/nakedbox
+      - name: boxes made with the last release still open (and the installer gets it)
+        run: |
+          NAKEDBOX_DIR=/tmp/last sh install.sh
+          python3 tests/e2e_upgrade.py /tmp/last/nakedbox target/release/nakedbox
+      - name: attacks without hardware speedup
+        run: |
+          [ -e /dev/kvm ] || { echo "this runner has no hardware speedup: the attacks above were already emulated"; exit 0; }
+          sudo chmod 000 /dev/kvm
+          python3 tests/e2e_hostile.py target/release/nakedbox
+
+  mac:
+    runs-on: macos-latest
+    steps:
+      - *checkout
+      - run: cargo clippy --release --locked --all-targets -- -D warnings
+      - run: cargo test --release --locked
+      - run: cargo build --release --locked
+      - name: the installer, with good and bad downloads
+        run: python3 tests/test_install.py
+      - run: brew install qemu
+      - run: ./target/release/nakedbox doctor
+      - name: agent checks (MCP)
+        run: python3 tests/e2e_mcp.py target/release/nakedbox
+      - name: attacks
+        run: python3 tests/e2e_hostile.py target/release/nakedbox
